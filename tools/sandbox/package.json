@@ -16,5 +16,9 @@
   "devDependencies": {
     "@types/node": "24.19.2",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "tar": "8.0.2",
+    "ws": "8.23.0"
   }
 }

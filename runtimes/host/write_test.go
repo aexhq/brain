@@ -203,6 +203,9 @@ func TestStalledNativeHostWriteDoesNotStopIndependentHostAndRecovers(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	stalled := bad.(*attachment).host
+	in := &observedNativeWriter{WriteCloser: stalled.in, entered: make(chan struct{})}
+	stalled.in = in
 	started := make(chan struct{}, 1)
 	opts := Options{Lifetime: ctx, SessionID: "peer", Event: func(string, json.RawMessage) error { started <- struct{}{}; return nil }}
 	peer, err := f.Open(ctx, opts)
@@ -217,13 +220,20 @@ func TestStalledNativeHostWriteDoesNotStopIndependentHostAndRecovers(t *testing.
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	deadline, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	prompt, stop := context.WithCancel(ctx)
 	defer stop()
 	blocked := make(chan error, 1)
-	go func() { blocked <- bad.Prompt(deadline, core.Text{Text: strings.Repeat("x", 1<<20)}) }()
+	go func() { blocked <- bad.Prompt(prompt, core.Text{Text: strings.Repeat("x", 1<<20)}) }()
+	// Encoding under race instrumentation can consume a short deadline before writing.
+	select {
+	case <-in.entered:
+		stop()
+	case <-ctx.Done():
+		t.Fatal("request did not enter the owned pipe: ", ctx.Err())
+	}
 	select {
 	case err := <-blocked:
-		if !errors.Is(err, context.DeadlineExceeded) {
+		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("stalled native pipe outcome: %v", err)
 		}
 	case <-time.After(time.Second):

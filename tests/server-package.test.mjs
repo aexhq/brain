@@ -58,6 +58,15 @@ after(async () => {
   }
 });
 
+test('installed OpenCode runtime preserves the overridden dependency contracts', () => {
+  const nodeModules = path.join(directory, 'node_modules', '@aexhq', `brainserver-${process.platform}-${process.arch}`, 'runtime', 'node_modules');
+  const checked = spawnSync(process.execPath, ['--test', path.join(root, 'runtimes/opencode/test/dependencies.test.mjs')], {
+    env: { ...process.env, BRAIN_TEST_OPENCODE_NODE_MODULES: nodeModules },
+    encoding: 'utf8', timeout: 15000,
+  });
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+});
+
 test('installed TypeScript declarations expose the server and client without extra dependencies', async () => {
   await writeFile(path.join(directory, 'consumer.ts'), `import { Pi, BrainServer, Model, AwsS3, Modal, E2B, Daytona, type Session } from 'brainserver';
 const brain: BrainServer = new BrainServer({providers:{openai:{apiKey:'key'}}, tools:[AwsS3(), Modal(), E2B(), Daytona()]});

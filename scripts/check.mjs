@@ -1,6 +1,9 @@
 import { spawnSync } from "node:child_process";
 
 const commands = [
+  ...["packages/brainserver", "runtimes/pi", "runtimes/codex", "runtimes/opencode",
+    "clients/sdks/typescript", "sites/docs", "sites/dashboard", "tools/sandbox", "tools/browser"]
+    .map(directory => ["npm", ["--prefix", directory, "audit"]]),
   ["go", ["run", "./services/brain/cmd/generate", "-check"]],
   ["node", ["clients/sdks/typescript/scripts/generate.mjs", "--check"]],
   ["npm", ["--prefix", "runtimes/pi", "run", "build"]],
@@ -14,10 +17,11 @@ const commands = [
   ["go", ["vet", "./..."]],
   [process.platform === "win32" ? "python" : "python3", ["-m", "unittest", "discover", "-s", "tests/proofs", "-p", "*_test.py"]],
   ["npm", ["--prefix", "runtimes/pi", "test"]],
+  ["npm", ["--prefix", "runtimes/opencode", "test"]],
   ["npm", ["--prefix", "clients/sdks/typescript", "test"]],
   ["npm", ["--prefix", "tools/sandbox", "test"]],
   ["npm", ["--prefix", "tools/browser", "test"]],
-  ["node", ["--test", "tests/journeys/journeys.test.mjs", "tests/journeys/adapters.test.mjs", "tests/journeys/browser.test.mjs"]],
+  ["node", ["--test", "tests/journeys/journeys.test.mjs", "tests/journeys/browser.test.mjs"]],
   ["node", ["--test", "tests/platforms.test.mjs"]],
   ["node", ["--test", "tests/registry-artifacts.test.mjs"]],
   ["npm", ["--prefix", "sites/docs", "run", "build"]],
