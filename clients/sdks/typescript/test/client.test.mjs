@@ -103,3 +103,49 @@ test("SSE handles split UTF-8 and comments without treating keepalives as events
   const events = []; for await (const event of client.observe("session")) events.push(event);
   assert.equal(events.length, 1); assert.equal(events[0].data.text, "你好");
 });
+
+test("concurrent event readers cancel their bodies on early return and parse failure without reconnecting", { timeout: 5000 }, async () => {
+  const cancelled = new Set();
+  let requests = 0;
+  const client = new Brain("http://brain.test", "token", async target => {
+    requests++;
+    const id = new URL(target).pathname.split("/")[2];
+    return new Response(new ReadableStream({
+      start(controller) {
+        const data = Number(id) % 2 === 0 ? JSON.stringify({ id }) : "not-json";
+        controller.enqueue(new TextEncoder().encode(`data: ${data}\n\n`));
+      },
+      cancel() { cancelled.add(id); },
+    }));
+  });
+  await Promise.all(Array.from({ length: 32 }, async (_, index) => {
+    const consume = async () => {
+      for await (const event of client.observe(String(index))) {
+        assert.equal(event.id, String(index));
+        break;
+      }
+    };
+    if (index % 2 === 0) await consume();
+    else await assert.rejects(consume(), SyntaxError);
+  }));
+  assert.equal(requests, 32);
+  assert.equal(cancelled.size, 32);
+  await client.dispose();
+});
+
+test("oversized event streams fail explicitly and release their body", async () => {
+  let cancelled = 0, requests = 0;
+  const client = new Brain("http://brain.test", "token", async () => {
+    requests++;
+    return new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array((4 << 20) + 1).fill(97)); },
+      cancel() { cancelled++; },
+    }));
+  });
+  await assert.rejects(async () => {
+    for await (const event of client.observe("bounded")) assert.fail(`unexpected event: ${event.id}`);
+  }, /event exceeds client limit/);
+  assert.equal(cancelled, 1);
+  assert.equal(requests, 1);
+  await client.dispose();
+});

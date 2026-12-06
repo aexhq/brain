@@ -41,6 +41,8 @@ type ProcessFactory struct {
 
 // Connection supplies an isolated process without changing the runtime's
 // protocol. Its implementation owns environment creation, files and cleanup.
+// Close must interrupt concurrent reads and writes before waiting for cleanup,
+// and report any failure to release owned resources.
 type Connection interface {
 	io.ReadWriteCloser
 	Directory() string
@@ -65,16 +67,18 @@ type process struct {
 	connection        Connection
 	cmd               *exec.Cmd
 	in                io.WriteCloser
-	writeMu           sync.Mutex
+	writeGate         chan struct{}
 	mu                sync.Mutex
 	pending           map[string]chan RunnerFrame
 	ctx               context.Context
 	cancel            context.CancelFunc
 	done              chan struct{}
+	stopped           chan struct{}
 	waited            chan struct{}
 	readDone          chan struct{}
 	callWG            sync.WaitGroup
 	err               error
+	stopErr           error
 	once              sync.Once
 	attachments       map[string]*attachment
 	active            chan struct{}
@@ -88,7 +92,7 @@ type process struct {
 	credentialContext [32]byte
 }
 
-func (f *ProcessFactory) start(ctx context.Context, opts Options) (*process, error) {
+func (f *ProcessFactory) start(ctx context.Context, opts Options) (result *process, err error) {
 	if f.Launch != nil {
 		return f.startIsolated(ctx, opts)
 	}
@@ -118,7 +122,7 @@ func (f *ProcessFactory) start(ctx context.Context, opts Options) (*process, err
 	started := false
 	defer func() {
 		if !started {
-			_ = os.RemoveAll(directory)
+			err = errors.Join(err, os.RemoveAll(directory))
 		}
 	}()
 	cmd := exec.CommandContext(procCtx, command[0], command[1:]...)
@@ -146,7 +150,7 @@ func (f *ProcessFactory) start(ctx context.Context, opts Options) (*process, err
 		cancel()
 		return nil, err
 	}
-	p := &process{owner: f.Pool, group: f.group, cmd: cmd, in: in, pending: make(map[string]chan RunnerFrame), ctx: procCtx, cancel: cancel, done: make(chan struct{}), waited: make(chan struct{}), readDone: make(chan struct{}), attachments: map[string]*attachment{}, active: make(chan struct{}, f.MaxActiveTurns), directory: directory, tools: make(chan struct{}, 32)}
+	p := &process{owner: f.Pool, group: f.group, cmd: cmd, in: in, writeGate: make(chan struct{}, 1), pending: make(map[string]chan RunnerFrame), ctx: procCtx, cancel: cancel, done: make(chan struct{}), stopped: make(chan struct{}), waited: make(chan struct{}), readDone: make(chan struct{}), attachments: map[string]*attachment{}, active: make(chan struct{}, f.MaxActiveTurns), directory: directory, tools: make(chan struct{}, 32)}
 	killTree, err := startOwned(cmd)
 	if err != nil {
 		cancel()
@@ -188,9 +192,9 @@ func (f *ProcessFactory) startIsolated(ctx context.Context, opts Options) (*proc
 		owner = ctx
 	}
 	procCtx, cancel := context.WithCancel(owner)
-	p := &process{connection: connection, owner: f.Pool, group: f.group, in: connection, pending: map[string]chan RunnerFrame{}, ctx: procCtx, cancel: cancel, done: make(chan struct{}), waited: make(chan struct{}), readDone: make(chan struct{}), attachments: map[string]*attachment{}, active: make(chan struct{}, 1), tools: make(chan struct{}, 32), killTree: connection.Close}
+	p := &process{connection: connection, owner: f.Pool, group: f.group, in: connection, writeGate: make(chan struct{}, 1), pending: map[string]chan RunnerFrame{}, ctx: procCtx, cancel: cancel, done: make(chan struct{}), stopped: make(chan struct{}), waited: make(chan struct{}), readDone: make(chan struct{}), attachments: map[string]*attachment{}, active: make(chan struct{}, 1), tools: make(chan struct{}, 32)}
 	go p.read(connection)
-	go func() { <-procCtx.Done(); _ = connection.Close(); <-p.readDone; close(p.waited) }()
+	go func() { <-procCtx.Done(); p.fail(procCtx.Err()); <-p.stopped; <-p.readDone; close(p.waited) }()
 	return p, nil
 }
 
@@ -201,9 +205,22 @@ func (p *process) fail(err error) {
 		p.mu.Unlock()
 		close(p.done)
 		p.cancel()
-		if p.killTree != nil {
-			_ = p.killTree()
-		}
+		// Interrupt I/O without making request cancellation wait for remote
+		// environment deletion. Close still joins this one owned cleanup task.
+		go func() {
+			defer close(p.stopped)
+			p.stopErr = p.in.Close()
+			if p.connection == nil && errors.Is(p.stopErr, os.ErrClosed) {
+				p.stopErr = nil
+			}
+			if p.killTree != nil {
+				err := p.killTree()
+				if errors.Is(err, os.ErrProcessDone) {
+					err = nil
+				}
+				p.stopErr = errors.Join(p.stopErr, err)
+			}
+		}()
 	})
 }
 
@@ -245,7 +262,7 @@ func (p *process) read(r io.Reader) {
 				response.Result = nil
 				response.Error = &core.Error{Code: core.Internal, Message: "model observation failed"}
 			}
-			if err := p.write(response); err != nil {
+			if err := p.write(p.ctx, response); err != nil {
 				p.fail(err)
 				return
 			}
@@ -297,7 +314,7 @@ func (p *process) read(r io.Reader) {
 				defer func() { <-p.tools }()
 				result, err := a.opts.Call(p.ctx, call)
 				if err != nil {
-					if err := p.write(RunnerFrame{Attachment: f.Attachment, Turn: f.Turn, ID: f.ID, Error: &core.Error{Code: core.Internal, Message: "tool dispatch failed"}}); err != nil {
+					if err := p.write(p.ctx, RunnerFrame{Attachment: f.Attachment, Turn: f.Turn, ID: f.ID, Error: &core.Error{Code: core.Internal, Message: "tool dispatch failed"}}); err != nil {
 						p.fail(err)
 					}
 					return
@@ -307,7 +324,7 @@ func (p *process) read(r io.Reader) {
 					p.fail(err)
 					return
 				}
-				if err := p.write(RunnerFrame{Attachment: f.Attachment, Turn: f.Turn, ID: f.ID, Result: b}); err != nil {
+				if err := p.write(p.ctx, RunnerFrame{Attachment: f.Attachment, Turn: f.Turn, ID: f.ID, Result: b}); err != nil {
 					p.fail(err)
 				}
 			}(f, call)
@@ -333,7 +350,12 @@ func (p *process) read(r io.Reader) {
 	p.fail(err)
 }
 
-func (p *process) write(f RunnerFrame) error {
+func (p *process) write(ctx context.Context, f RunnerFrame) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(f)
 	if err != nil {
 		return err
@@ -341,9 +363,35 @@ func (p *process) write(f RunnerFrame) error {
 	if len(b)+1 > MaxFrame {
 		return errors.New("harness RunnerFrame too large")
 	}
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
-	_, err = p.in.Write(append(b, '\n'))
+	select {
+	case p.writeGate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.done:
+		return errors.New("harness host stopped")
+	}
+	defer func() { <-p.writeGate }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-p.done:
+		return errors.New("harness host stopped")
+	default:
+	}
+	stop := context.AfterFunc(ctx, func() { p.fail(ctx.Err()) })
+	n, err := p.in.Write(append(b, '\n'))
+	stop()
+	if ctx.Err() != nil {
+		p.fail(ctx.Err())
+		return ctx.Err()
+	}
+	if err == nil && n != len(b)+1 {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		p.fail(err)
+	}
 	return err
 }
 
@@ -369,8 +417,8 @@ func (a *attachment) request(ctx context.Context, method string, params any) (js
 	}
 	p.pending[id] = ch
 	p.mu.Unlock()
-	if err := p.write(RunnerFrame{Attachment: a.id, Turn: turn, ID: id, Method: method, Params: b}); err != nil {
-		p.fail(err)
+	defer func() { p.mu.Lock(); delete(p.pending, id); p.mu.Unlock() }()
+	if err := p.write(ctx, RunnerFrame{Attachment: a.id, Turn: turn, ID: id, Method: method, Params: b}); err != nil {
 		return nil, err
 	}
 	select {
@@ -505,7 +553,7 @@ func (a *attachment) Close() error {
 		}
 		a.pool.mu.Unlock()
 		if empty {
-			a.host.Close()
+			a.closeErr = errors.Join(a.closeErr, a.host.Close())
 		}
 	})
 	return a.closeErr
@@ -513,12 +561,13 @@ func (a *attachment) Close() error {
 func (p *process) Close() error {
 	p.closeOnce.Do(func() {
 		p.fail(errors.New("harness closed"))
-		p.in.Close()
+		<-p.stopped
 		<-p.waited
 		<-p.readDone
 		p.callWG.Wait()
+		p.closeErr = p.stopErr
 		if p.directory != "" {
-			p.closeErr = os.RemoveAll(p.directory)
+			p.closeErr = errors.Join(p.closeErr, os.RemoveAll(p.directory))
 		}
 		p.owner.mu.Lock()
 		p.group.hosts = slices.DeleteFunc(p.group.hosts, func(host *process) bool { return host == p })

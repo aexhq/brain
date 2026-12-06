@@ -49,6 +49,11 @@ await client.dispose();
 
 The alias `runtime` prefixes each function name. Return a JSON value; the SDK places it in `structured_content` and renders it as text. Throw an error to return a tool failure. Honor `signal` to stop local work after cancellation. The low-level wire input accepts `browser_transport: "rpc"` for the WebSocket carrier.
 
+Await each `progress` call instead of sending concurrent updates. Progress is
+live-only and bounded; overloaded progress fails explicitly rather than blocking
+other executors. An update already in flight can finish after cancellation or a
+terminal result, so treat it as advisory, not evidence that the action completed.
+
 Keep the client process alive while callbacks are needed. `dispose()` closes its executors without closing saved sessions. After restart or restore, call `client.rebind(sessionID, matchingTools, "sse")` and explicitly resume/send as required by the session status. Rebinding changes the connection, never replays an action. An unavailable executor fails before dispatch; a connection lost after dispatch reports an unknown outcome. Reading history or observing events cannot execute callbacks.
 
 ## Select models and managed tools

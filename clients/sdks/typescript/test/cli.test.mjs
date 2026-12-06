@@ -26,3 +26,18 @@ test('CLI dispatches SDK actions asynchronously and disposes on success and fail
   assert.equal(calls.at(-1), 'disposed');
   assert.equal(calls.filter(value => value === 'disposed').length, 2);
 });
+
+test('CLI reports an uncertain send without replaying it and still disposes its client', async () => {
+  let sends = 0, disposed = 0;
+  const output = [];
+  const client = {
+    async send() { sends++; throw new Error('acknowledgement lost'); },
+    async dispose() { disposed++; },
+  };
+  await assert.rejects(main(['send', 'session', 'act once'], {
+    client, output: value => output.push(value),
+  }), /acknowledgement lost/);
+  assert.equal(sends, 1);
+  assert.equal(disposed, 1);
+  assert.deepEqual(output, []);
+});

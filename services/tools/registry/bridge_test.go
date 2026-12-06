@@ -17,21 +17,22 @@ func TestRuntimeBridgeScopeLossAndNoReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := core.Session{ID: core.ID(), Tenant: "one", Config: core.Config{Bindings: []core.ToolBinding{{Alias: "runtime", Executor: credential.ID, Runtime: []core.Tool{tool}}}}}
-	if _, err := b.Resolve(s, s.Config.Bindings[0]); err == nil {
+	admission := core.ID()
+	if _, err := b.Resolve(s, s.Config.Bindings[0], admission); err == nil {
 		t.Fatal("disconnected registration admitted")
 	}
 	c, err := b.Attach(credential.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bindings, err := b.Resolve(s, s.Config.Bindings[0])
+	bindings, err := b.Resolve(s, s.Config.Bindings[0], admission)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.Descriptors = []core.Tool{tool}
 	wrong := s
 	wrong.Tenant = "two"
-	if _, err := b.Resolve(wrong, s.Config.Bindings[0]); err == nil {
+	if _, err := b.Resolve(wrong, s.Config.Bindings[0], ""); err == nil {
 		t.Fatal("cross-tenant executor accepted")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

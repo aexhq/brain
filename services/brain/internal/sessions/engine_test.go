@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -269,12 +270,65 @@ func TestResidentReuseAndEviction(t *testing.T) {
 type closingRunner struct {
 	testRunner
 	closing, finish chan struct{}
+	err             error
 }
 
 func (r *closingRunner) Close() error {
 	close(r.closing)
 	<-r.finish
-	return nil
+	return r.err
+}
+
+func TestRunnerCleanupFailureIsReportedWithoutLosingCapacity(t *testing.T) {
+	for _, evict := range []bool{false, true} {
+		name := "drop"
+		if evict {
+			name = "evict"
+		}
+		t.Run(name, func(t *testing.T) {
+			failure := errors.New("owned runtime cleanup failed")
+			finished := make(chan struct{})
+			close(finished)
+			runner := &closingRunner{
+				closing: make(chan struct{}),
+				finish:  finished,
+				err:     failure,
+			}
+			a := &entry{ready: finished, runner: runner}
+			var output bytes.Buffer
+			e := &Engine{
+				opts:     Options{Logger: slog.New(slog.NewJSONHandler(&output, nil))},
+				resident: make(chan struct{}, 1),
+				entries:  map[string]*entry{"idle": a},
+			}
+			e.resident <- struct{}{}
+			expectedResident := 0
+			if evict {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				if err := e.acquireRunner(ctx); err != nil {
+					t.Fatal(err)
+				}
+				expectedResident = 1
+			} else {
+				e.dropRunner(a)
+			}
+			e.dropRunner(a)
+			if a.runner != nil || len(e.resident) != expectedResident {
+				t.Fatalf("cleanup lost runner capacity: attached=%v resident=%d", a.runner != nil, len(e.resident))
+			}
+			var record struct {
+				Level string `json:"level"`
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(output.Bytes(), &record); err != nil {
+				t.Fatalf("cleanup failure was not reported once: %q: %v", output.String(), err)
+			}
+			if record.Level != "ERROR" || record.Error != failure.Error() {
+				t.Fatalf("cleanup failure was not preserved: %s", output.String())
+			}
+		})
+	}
 }
 
 type waitingContext struct {

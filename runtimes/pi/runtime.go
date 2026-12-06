@@ -19,16 +19,15 @@ type State interface {
 }
 
 func Factory(client *api.Client, state State, maxBytes int64) *harness.ProcessFactory {
-	return &harness.ProcessFactory{Steering: true, MaxShared: 1, MaxActiveTurns: 1, Launch: func(ctx context.Context, o harness.Options) (harness.Connection, error) {
+	return &harness.ProcessFactory{Steering: true, MaxShared: 1, MaxActiveTurns: 1, Launch: func(ctx context.Context, o harness.Options) (result harness.Connection, err error) {
 		env, err := client.Create(ctx, api.Create{Tenant: core.Tenant(ctx), Session: o.SessionID, Profile: "pi"})
 		if err != nil {
 			return nil, err
 		}
 		c := &connection{client: client, id: env.ID, session: o.SessionID, state: state, maxBytes: maxBytes}
-		ok := false
 		defer func() {
-			if !ok {
-				_ = c.Close()
+			if result == nil {
+				err = errors.Join(err, c.Close())
 			}
 		}()
 		if err = importNative(ctx, c, o.SessionID); err != nil {
@@ -42,7 +41,6 @@ func Factory(client *api.Client, state State, maxBytes int64) *harness.ProcessFa
 		if err != nil {
 			return nil, err
 		}
-		ok = true
 		return c, nil
 	}}
 }
@@ -61,11 +59,11 @@ func (c *connection) Directory() string { return "/workspace/native" }
 func (c *connection) Close() error {
 	c.once.Do(func() {
 		if c.ReadWriteCloser != nil {
-			_ = c.ReadWriteCloser.Close()
+			c.err = c.ReadWriteCloser.Close()
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		c.err = c.client.Remove(ctx, c.id)
+		c.err = errors.Join(c.err, c.client.Remove(ctx, c.id))
 	})
 	return c.err
 }

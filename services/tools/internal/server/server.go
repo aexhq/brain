@@ -110,9 +110,15 @@ func (s *Server) rpc(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	rc := http.NewResponseController(w)
 	var mu sync.Mutex
+	finished := false
+	defer func() { mu.Lock(); finished = true; mu.Unlock() }()
 	write := func(f api.Frame) {
 		mu.Lock()
 		defer mu.Unlock()
+		if finished {
+			return
+		}
+		finished = f.Done
 		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		if e := json.NewEncoder(w).Encode(f); e == nil {
 			_ = rc.Flush()
@@ -126,8 +132,14 @@ func (s *Server) rpc(w http.ResponseWriter, r *http.Request) {
 	case "credentials.validate":
 		err = s.Registry.ValidateCredentials(ctx, in.Session)
 	case "bind":
-		err = s.Registry.Bind(ctx, &in.Session)
+		err = s.Registry.Bind(ctx, &in.Session, in.Admission)
 		out.Session = &in.Session
+	case "rollback":
+		if !core.ValidID(in.Admission) {
+			err = core.E(core.Invalid, "a creation admission id is required")
+			break
+		}
+		s.Registry.Rollback(in.Tenant, in.Session.ID, in.Admission)
 	case "describe":
 		out.Tools, err = s.Registry.Describe(ctx, in.Session)
 	case "catalog":
