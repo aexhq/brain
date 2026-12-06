@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -231,8 +232,10 @@ func TestFiniteConcurrentTurnsCompleteAndReleaseResidentRunnersOnShutdown(t *tes
 	e.opts.MaxActive = 2
 	e.active, e.resident = make(chan struct{}, 2), make(chan struct{}, 2)
 	e.opts.Factories["pi"] = &measuredFactory{started: func(int) {}}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// This is a finite-progress check, not a shared CI filesystem-throughput target.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	var admitted, completed atomic.Int32
 	results := make(chan error, 8)
 	start := make(chan struct{})
 	for client := range 8 {
@@ -256,6 +259,7 @@ func TestFiniteConcurrentTurnsCompleteAndReleaseResidentRunnersOnShutdown(t *tes
 					if err != nil {
 						return fmt.Errorf("client %d admission: %w", client, err)
 					}
+					admitted.Add(1)
 				waiting:
 					for {
 						select {
@@ -273,6 +277,7 @@ func TestFiniteConcurrentTurnsCompleteAndReleaseResidentRunnersOnShutdown(t *tes
 									return err
 								}
 								if status.Status == "idle" {
+									completed.Add(1)
 									break waiting
 								}
 							}
@@ -296,7 +301,7 @@ func TestFiniteConcurrentTurnsCompleteAndReleaseResidentRunnersOnShutdown(t *tes
 				t.Fatal(err)
 			}
 		case <-ctx.Done():
-			t.Fatal("finite admitted workload did not drain: ", ctx.Err())
+			t.Fatalf("finite admitted workload did not drain (%d admitted, %d completed): %v", admitted.Load(), completed.Load(), ctx.Err())
 		}
 	}
 	if err := e.Shutdown(ctx); err != nil {

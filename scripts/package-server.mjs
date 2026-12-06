@@ -40,6 +40,11 @@ const opencode = JSON.parse(await readFile(path.join(root, 'runtimes/opencode/pa
 for (const [name, version] of Object.entries({ ...pi.dependencies, ...sandbox.dependencies, ...codex.dependencies, ...opencode.dependencies })) {
   assert.equal(pkg.dependencies[name], version, `brainserver must pin ${name} to the integration's version`);
 }
+for (const integration of [pi, sandbox, codex, opencode]) {
+  for (const [name, version] of Object.entries(integration.overrides ?? {})) {
+    assert.deepEqual(pkg.overrides[name], version, `brainserver must preserve the ${name} dependency override`);
+  }
+}
 const archives = [];
 const productionLock = JSON.parse(await readFile(path.join(root, 'packages/brainserver/package-lock.json'), 'utf8'));
 async function pack(directory, name) {

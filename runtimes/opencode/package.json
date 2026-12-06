@@ -4,10 +4,19 @@
   "type": "module",
   "scripts": {
     "build": "node --check src/main.mjs",
-    "test": "node --test ../../tests/journeys/adapters.test.mjs"
+    "test": "node --test test/*.test.mjs ../../tests/journeys/adapters.test.mjs"
   },
   "overrides": {
-    "@effect/platform-node-shared": "4.0.1"
+    "@ai-sdk/provider-utils": "4.0.33",
+    "@effect/platform-node-shared": "4.0.1",
+    "@modelcontextprotocol/client": "2.3.1",
+    "cross-spawn": "7.1.2",
+    "glob": "14.0.7",
+    "minimatch": "11.0.10",
+    "tar": "8.0.2",
+    "undici@8": "8.14.1",
+    "ws": "8.23.0",
+    "zod": "4.6.7"
   },
   "dependencies": {
     "@effect/platform-node": "4.0.1",
