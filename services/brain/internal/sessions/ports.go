@@ -37,7 +37,9 @@ type Repository interface {
 type ToolExecutor interface {
 	PrepareCredentials(context.Context, core.Session, []core.CredentialInput) ([]credential.Record, error)
 	ValidateCredentials(context.Context, core.Session) error
-	Bind(context.Context, *core.Session) error
+	Bind(context.Context, *core.Session, string) error
+	Rollback(string, string, string)
+	CloseSession(string, string)
 	Describe(context.Context, core.Session) ([]core.Tool, error)
 	NeedsInspection(string) bool
 	Invoke(context.Context, core.Session, core.ToolScope, core.Call, func(json.RawMessage)) (core.Result, error)

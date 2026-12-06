@@ -33,8 +33,9 @@ type Reply struct {
 	Progress   json.RawMessage `json:"progress,omitempty"`
 }
 type pendingCall struct {
-	result   chan core.Result
-	progress func(json.RawMessage)
+	result      chan core.Result
+	progress    func(json.RawMessage)
+	progressing bool
 }
 type Connection struct {
 	ID       string
@@ -43,20 +44,21 @@ type Connection struct {
 	pending  map[string]*pendingCall
 }
 type executor struct {
-	tenant, session, binding string
-	tools                    []core.Tool
-	key                      [32]byte
-	connection               *Connection
-	created                  time.Time
+	tenant, session, binding, admission string
+	tools                               []core.Tool
+	key                                 [32]byte
+	connection                          *Connection
+	created                             time.Time
 }
 
 // Bridge owns live callback routes, separately from replayable event history.
 type Bridge struct {
-	mu        sync.Mutex
-	executors map[string]*executor
-	tokens    map[[32]byte]string
-	limit     int
-	closed    bool
+	mu          sync.Mutex
+	executors   map[string]*executor
+	tokens      map[[32]byte]string
+	limit       int
+	progressing int
+	closed      bool
 }
 
 func NewBridge(limit int) *Bridge {
@@ -172,6 +174,18 @@ func (b *Bridge) CloseSession(tenant, id string) {
 		}
 	}
 }
+func (b *Bridge) Rollback(tenant, id, admission string) {
+	if admission == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for key, e := range b.executors {
+		if e.tenant == tenant && e.session == id && e.admission == admission {
+			b.remove(key, e)
+		}
+	}
+}
 func (b *Bridge) Close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -181,7 +195,10 @@ func (b *Bridge) Close() {
 	}
 }
 
-func (b *Bridge) Resolve(s core.Session, binding core.ToolBinding) ([]Binding, error) {
+func (b *Bridge) Resolve(s core.Session, binding core.ToolBinding, admission string) ([]Binding, error) {
+	if admission != "" && !core.ValidID(admission) {
+		return nil, core.E(core.Invalid, "invalid creation admission id")
+	}
 	b.mu.Lock()
 	e := b.executors[binding.Executor]
 	if e != nil {
@@ -189,12 +206,21 @@ func (b *Bridge) Resolve(s core.Session, binding core.ToolBinding) ([]Binding, e
 			b.mu.Unlock()
 			return nil, core.E(core.Forbidden, "executor scope or descriptor mismatch")
 		}
-		if s.Descriptors == nil && e.connection == nil {
+		if admission != "" && e.connection == nil {
 			b.mu.Unlock()
 			return nil, core.E(core.Conflict, "executor must connect before session creation")
 		}
-		e.session = s.ID
-	} else if s.Descriptors == nil {
+		if admission != "" {
+			if e.session != "" && e.admission != admission {
+				b.mu.Unlock()
+				return nil, core.E(core.Conflict, "executor belongs to another creation")
+			}
+			e.session, e.admission = s.ID, admission
+		} else if e.session != s.ID || s.Descriptors == nil {
+			b.mu.Unlock()
+			return nil, core.E(core.Conflict, "executor has no admitted session")
+		}
+	} else if admission != "" || s.Descriptors == nil {
 		b.mu.Unlock()
 		return nil, core.E(core.Invalid, "executor is unavailable")
 	}
@@ -239,7 +265,7 @@ func (b *Bridge) call(ctx context.Context, id, name string, r Request, progress 
 		return core.ToolError("runtime connection lost; action may already have happened", true)
 	case <-ctx.Done():
 		b.mu.Lock()
-		if e.connection == c {
+		if b.executors[id] == e && e.connection == c {
 			select {
 			case c.Commands <- Command{Type: "cancel", Connection: c.ID, CallID: r.Call}:
 			default:
@@ -254,28 +280,47 @@ func (b *Bridge) call(ctx context.Context, id, name string, r Request, progress 
 
 func (b *Bridge) Reply(id string, reply Reply) error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	e := b.executors[id]
 	if e == nil || e.connection == nil || e.connection.ID != reply.Connection {
+		b.mu.Unlock()
 		return core.E(core.Conflict, "stale executor connection")
 	}
 	p := e.connection.pending[reply.CallID]
 	if p == nil {
+		b.mu.Unlock()
 		return core.E(core.Conflict, "call is not outstanding")
 	}
 	if (reply.Result == nil) == (len(reply.Progress) == 0) {
+		b.mu.Unlock()
 		return core.E(core.Invalid, "reply requires one progress or result payload")
 	}
 	if reply.Result != nil {
 		delete(e.connection.pending, reply.CallID)
 		p.result <- *reply.Result
+		b.mu.Unlock()
 		return nil
 	}
 	if len(reply.Progress) > 64<<10 || !json.Valid(reply.Progress) {
+		b.mu.Unlock()
 		return core.E(core.Invalid, "invalid progress payload")
 	}
-	if p.progress != nil {
-		p.progress(reply.Progress)
+	if p.progress == nil {
+		b.mu.Unlock()
+		return nil
 	}
+	if p.progressing || b.progressing >= b.limit {
+		b.mu.Unlock()
+		return core.E(core.Overloaded, "runtime progress capacity reached")
+	}
+	p.progressing = true
+	b.progressing++
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		p.progressing = false
+		b.progressing--
+		b.mu.Unlock()
+	}()
+	p.progress(reply.Progress)
 	return nil
 }

@@ -52,20 +52,21 @@ type Options struct {
 }
 
 type Engine struct {
-	opts         Options
-	ctx          context.Context
-	cancel       context.CancelFunc
-	mu           sync.Mutex
-	hydrateMu    sync.Mutex
-	entries      map[string]*entry
-	active       chan struct{}
-	resident     chan struct{}
-	wg           sync.WaitGroup
-	closed       bool
-	shutdownOnce sync.Once
-	stopped      chan struct{}
-	shutdownErr  error
-	syncer       *replication.Worker
+	opts          Options
+	ctx           context.Context
+	cancel        context.CancelFunc
+	mu            sync.Mutex
+	hydrateMu     sync.Mutex
+	entries       map[string]*entry
+	active        chan struct{}
+	resident      chan struct{}
+	runnerChanged chan struct{}
+	wg            sync.WaitGroup
+	closed        bool
+	shutdownOnce  sync.Once
+	stopped       chan struct{}
+	shutdownErr   error
+	syncer        *replication.Worker
 }
 
 type queued struct {
@@ -467,12 +468,11 @@ func (e *Engine) Create(ctx context.Context, g core.Grant, input core.CreateSess
 		return core.Session{}, core.E(core.Invalid, "a caller-supplied session id is required")
 	}
 	s := core.Session{ID: input.ID, Tenant: g.Tenant, Harness: input.Harness, Config: input.Config, Status: "idle", CreatedAt: now, UpdatedAt: now}
+	admission := core.ID()
 	admitted := false
 	defer func() {
 		if !admitted {
-			if closer, ok := e.opts.Tools.(interface{ CloseSession(string, string) }); ok {
-				closer.CloseSession(s.Tenant, s.ID)
-			}
+			e.opts.Tools.Rollback(s.Tenant, s.ID, admission)
 		}
 	}()
 	if s.Config.Tools == nil {
@@ -503,7 +503,7 @@ func (e *Engine) Create(ctx context.Context, g core.Grant, input core.CreateSess
 			return core.Session{}, err
 		}
 	}
-	if err := e.opts.Tools.Bind(ctx, &s); err != nil {
+	if err := e.opts.Tools.Bind(ctx, &s, admission); err != nil {
 		return core.Session{}, err
 	}
 	s.Checkpoint = &core.Checkpoint{ID: core.ID(), Config: s.Config, Time: now, Files: []core.NativeFile{}}
@@ -549,9 +549,7 @@ func (e *Engine) status(a *entry, status, input string) error {
 	}
 	a.meta.Status = status
 	if status == "closed" {
-		if closer, ok := e.opts.Tools.(interface{ CloseSession(string, string) }); ok {
-			closer.CloseSession(a.meta.Tenant, a.meta.ID)
-		}
+		e.opts.Tools.CloseSession(a.meta.Tenant, a.meta.ID)
 	}
 	a.meta.UpdatedAt = time.Now().UTC()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -772,6 +770,7 @@ func (e *Engine) run(ctx context.Context, a *entry, q queued) (runErr error) {
 		a.executing = false
 		a.runCtx = nil
 		a.mu.Unlock()
+		e.notifyRunnerAvailability()
 	}()
 	if e.opts.Metrics != nil {
 		e.opts.Metrics.QueueDelay.Record(ctx, time.Since(q.event.Time).Seconds())
@@ -980,47 +979,72 @@ func (e *Engine) dropRunner(a *entry) {
 	a.runner = nil
 	a.mu.Unlock()
 	if runner != nil {
-		runner.Close()
+		if err := runner.Close(); err != nil {
+			e.opts.Logger.Error("runtime cleanup failed", "error", err)
+		}
 		<-e.resident
 	}
 }
 
 func (e *Engine) acquireRunner(ctx context.Context) error {
-	select {
-	case e.resident <- struct{}{}:
-		return nil
-	default:
-	}
-	e.mu.Lock()
-	entries := make([]*entry, 0, len(e.entries))
-	for _, a := range e.entries {
-		entries = append(entries, a)
-	}
-	e.mu.Unlock()
-	for _, a := range entries {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		select {
-		case <-a.ready:
+		case e.resident <- struct{}{}:
+			return nil
 		default:
-			continue
 		}
-		a.mu.Lock()
-		if a.executing || a.runner == nil {
+		e.mu.Lock()
+		// Idle runners keep their tokens. Observe notifications before scanning
+		// so a changing set of busy owners cannot leave this waiter asleep.
+		if e.runnerChanged == nil {
+			e.runnerChanged = make(chan struct{})
+		}
+		changed := e.runnerChanged
+		entries := make([]*entry, 0, len(e.entries))
+		for _, a := range e.entries {
+			entries = append(entries, a)
+		}
+		e.mu.Unlock()
+		for _, a := range entries {
+			select {
+			case <-a.ready:
+			default:
+				continue
+			}
+			a.mu.Lock()
+			if a.executing || a.runner == nil {
+				a.mu.Unlock()
+				continue
+			}
+			runner := a.runner
+			a.runner = nil
 			a.mu.Unlock()
-			continue
+			if err := runner.Close(); err != nil {
+				e.opts.Logger.Error("evicted runtime cleanup failed", "error", err)
+			}
+			// Transfer the evicted runner's slot directly. Releasing it first lets a
+			// concurrent waiter take it while this execution waits behind idle runners.
+			return nil
 		}
-		runner := a.runner
-		a.runner = nil
-		a.mu.Unlock()
-		runner.Close()
-		// Transfer the evicted runner's slot directly. Releasing it first lets a
-		// concurrent waiter take it while this execution waits behind idle runners.
-		return nil
+		select {
+		case e.resident <- struct{}{}:
+			return nil
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	select {
-	case e.resident <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+}
+
+func (e *Engine) notifyRunnerAvailability() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.runnerChanged != nil {
+		close(e.runnerChanged)
+		e.runnerChanged = nil
 	}
 }
 

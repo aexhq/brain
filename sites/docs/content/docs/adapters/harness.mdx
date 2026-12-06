@@ -30,7 +30,7 @@ The application package exports these contracts as `brain.HarnessFactory`, `brai
 | `Steer(ctx, text)` | Steers an active turn if `Factory.SupportsSteering()` is enabled. |
 | `Interrupt(ctx)` | Aborts the active turn cleanly when the caller sends `user.interrupt` or closes the session. |
 | `Checkpoint(ctx)` | Returns the list of `core.NativeFile` entries (`path`, `size`, `append_only`) relative to `Dir` required to restore the conversation. |
-| `Close()` | Terminates the runner and releases its resources. |
+| `Close()` | Terminates the runner, releases its resources, and reports owned cleanup failures. |
 
 ### Core runner invariants
 
@@ -45,6 +45,21 @@ You do not need to write Go code to add a harness runner. Every entry in the `"h
 - **Frame limit:** Each line is capped at `4 MiB` (`MaxFrame = 4 << 20`) with strict JSON decoding (`DisallowUnknownFields`).
 - **Standard streams:** `stdout` is reserved strictly for `RunnerFrame` JSON lines. Brain suppresses runner diagnostic payloads from logs.
 - **Startup timeout:** The initial `open` request during `Factory.Open` has a 30-second timeout.
+- **Write timeout:** Writer admission and each frame write share a five-second
+  budget, shortened by caller cancellation. Cancellation before writer admission
+  leaves other attachments running. An interrupted or partial write stops that
+  owned transport and its attachments, not unrelated hosts; actions may already
+  have happened and are not replayed. A custom `Connection.Close` must interrupt
+  concurrent reads and writes before waiting for environment cleanup, and return
+  any cleanup failure.
+- **Shutdown errors:** Explicit attachment, process and pool closure waits for
+  owned cleanup and retains its errors across repeated closes. Pool shutdown
+  continues closing independent hosts after a failure. Request cancellation does
+  not wait for remote deletion. Failed hosts retain their host-capacity reservation
+  until the owned cleanup attempt finishes; Sandbox separately retains registered
+  environments after failed deletion, counting them against its capacity until a
+  successful retry. Brain logs cleanup failures when it drops or evicts a resident
+  runner.
 
 ### Brain → Runner requests (`stdin`)
 

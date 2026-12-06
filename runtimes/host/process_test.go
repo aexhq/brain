@@ -39,6 +39,15 @@ func TestSharedHostHelper(t *testing.T) {
 					send(frame)
 					continue
 				}
+				if options.Config.Model == "stop-reading" {
+					frame.Method = ""
+					frame.Params = nil
+					frame.Result = json.RawMessage(`{}`)
+					send(frame)
+					for {
+						time.Sleep(time.Hour)
+					}
+				}
 				if options.Config.Model == "wait-open" {
 					if os.WriteFile(options.Dir+"/started", []byte("ready"), 0600) != nil {
 						os.Exit(5)
@@ -185,6 +194,11 @@ func TestSharedHostAdmissionActiveCapsCancellationAndCrash(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
+	}
+	select {
+	case <-replacement.(*attachment).host.stopped:
+	case <-ctx.Done():
+		t.Fatal("crashed host cleanup did not release its reservation")
 	}
 	recovered, err := f.Open(ctx, options("recovered"))
 	if err != nil {

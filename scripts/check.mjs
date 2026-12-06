@@ -12,6 +12,7 @@ const commands = [
   ["node", ["--test", "tests/server-package.test.mjs"]],
   ["go", ["test", "-count=1", "./..."]],
   ["go", ["vet", "./..."]],
+  [process.platform === "win32" ? "python" : "python3", ["-m", "unittest", "discover", "-s", "tests/proofs", "-p", "*_test.py"]],
   ["npm", ["--prefix", "runtimes/pi", "test"]],
   ["npm", ["--prefix", "clients/sdks/typescript", "test"]],
   ["npm", ["--prefix", "tools/sandbox", "test"]],

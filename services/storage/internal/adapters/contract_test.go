@@ -14,8 +14,8 @@ import (
 	"github.com/aexhq/brain/services/storage/internal/adapters/sqlite"
 )
 
-func TestAdapterContract(t *testing.T) {
-	factories := map[string]func(*testing.T) adapters.Adapter{
+func localFactories() map[string]func(*testing.T) adapters.Adapter {
+	return map[string]func(*testing.T) adapters.Adapter{
 		"memory": func(t *testing.T) adapters.Adapter { return memory.New() },
 		"filesystem": func(t *testing.T) adapters.Adapter {
 			s, e := filesystem.New(t.TempDir())
@@ -32,7 +32,10 @@ func TestAdapterContract(t *testing.T) {
 			return s
 		},
 	}
-	for name, factory := range factories {
+}
+
+func TestAdapterContract(t *testing.T) {
+	for name, factory := range localFactories() {
 		t.Run(name, func(t *testing.T) {
 			s := factory(t)
 			contract(t, s)

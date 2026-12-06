@@ -32,11 +32,26 @@ operations used by the session owner. `services/brain` constructs concrete imple
 and owns their shutdown. The HTTP API depends only on `api.Catalog` for tool discovery.
 These Go extension points live under `internal/` and require a source build.
 
+Each session creation has an admission ID distinct from its caller-supplied session
+ID. `ToolExecutor.Bind` associates provisional runtime executors with that admission.
+Failed binding or persistence rolls back only that attempt's executors, preserving
+an existing session or a concurrent creation winner. Both the embedded registry and
+Tools RPC require the admission ID. `CloseSession` closes the admitted session's
+executors; it is not creation rollback.
+
 `tools.Registry` owns authorization, schemas, deadlines, inspection delegation,
 and output policy. `tools.Transport` owns one call's wire protocol and connection
 cleanup. `tools.NewWithTransports` accepts compiled transport implementations;
 adding a protocol does not change scheduling. External tools still use HTTP/SSE/MCP
 without changing Go code.
+
+Runtime-executor progress callbacks run outside the bridge ownership lock. Only
+one progress callback per call may run at once, with a bridge-wide in-flight
+limit equal to its executor capacity. Excess progress returns `overloaded`;
+terminal results and connection cleanup do not wait for these callbacks.
+Progress admitted before cancellation, detachment or a terminal result may still
+finish afterwards. Its capacity remains reserved until the callback returns,
+including across reconnects; it cannot change the call's terminal outcome.
 
 ## How each boundary plugs in
 

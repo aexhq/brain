@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -95,7 +96,14 @@ func startOwned(cmd *exec.Cmd) (func() error, error) {
 		return nil, err
 	}
 	return func() error {
-		_ = syscall.Kill(-group, syscall.SIGKILL)
-		return cmd.Process.Signal(syscall.SIGTERM)
+		groupErr := syscall.Kill(-group, syscall.SIGKILL)
+		if errors.Is(groupErr, syscall.ESRCH) {
+			groupErr = nil
+		}
+		processErr := cmd.Process.Signal(syscall.SIGTERM)
+		if errors.Is(processErr, os.ErrProcessDone) {
+			processErr = nil
+		}
+		return errors.Join(groupErr, processErr)
 	}, nil
 }

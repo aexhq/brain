@@ -222,6 +222,11 @@ func testNativeOwnedHostFailure(t *testing.T, name string) {
 			t.Fatal(ctx.Err())
 		}
 	}
+	select {
+	case <-a.(*attachment).host.stopped:
+	case <-ctx.Done():
+		t.Fatal("native host cleanup did not finish")
+	}
 	recovered, err := f.Open(ctx, opts())
 	if err != nil {
 		t.Fatal(err)

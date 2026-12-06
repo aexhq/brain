@@ -43,7 +43,7 @@ func TestSessionsProviderScopesTargetsAndExcludesPrivateState(t *testing.T) {
 	defer registry.Close()
 	registry.Providers = map[string]tools.Provider{"sessions": p}
 	s := brain.Session{ID: core.ID(), Tenant: "a", Config: brain.SessionConfig{Bindings: []brain.ToolBinding{{Alias: "history", Provider: "sessions", Operations: []string{"read"}}}}}
-	if err := registry.Bind(ctx, &s); err != nil {
+	if err := registry.Bind(ctx, &s, core.ID()); err != nil {
 		t.Fatal(err)
 	}
 	for _, target := range []string{allowed, strings.Repeat("b", 32), foreign} {

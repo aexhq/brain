@@ -78,8 +78,10 @@ func input(op string, s core.Session) Request {
 	s = tools.CredentialSession(s)
 	return Request{Operation: op, Tenant: s.Tenant, Session: s, Credentials: s.Credentials}
 }
-func (c *Client) Bind(ctx context.Context, s *core.Session) error {
-	f, e := c.Do(ctx, input("bind", *s), nil)
+func (c *Client) Bind(ctx context.Context, s *core.Session, admission string) error {
+	in := input("bind", *s)
+	in.Admission = admission
+	f, e := c.Do(ctx, in, nil)
 	if e != nil {
 		return e
 	}
@@ -120,6 +122,11 @@ func (c *Client) CloseSession(tenant, id string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, _ = c.Do(ctx, Request{Operation: "close", Tenant: tenant, Session: core.Session{ID: id}}, nil)
+}
+func (c *Client) Rollback(tenant, id, admission string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = c.Do(ctx, Request{Operation: "rollback", Tenant: tenant, Session: core.Session{ID: id}, Admission: admission}, nil)
 }
 
 func (c *Client) PrepareCredentials(ctx context.Context, s core.Session, inputs []core.CredentialInput) ([]credential.Record, error) {

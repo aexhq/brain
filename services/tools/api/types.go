@@ -18,6 +18,7 @@ const (
 type Request struct {
 	Inputs      []core.CredentialInput `json:"inputs,omitempty"`
 	Operation   string                 `json:"operation"`
+	Admission   string                 `json:"admission,omitempty"`
 	Tenant      string                 `json:"tenant"`
 	Session     core.Session           `json:"session"`
 	Credentials []credential.Record    `json:"credentials,omitempty"`

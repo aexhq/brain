@@ -35,6 +35,8 @@ type HostPool struct {
 	starting, active int
 	pendingHosts     int
 	closed           bool
+	closeOnce        sync.Once
+	closeErr         error
 }
 
 type hostGroup struct {
@@ -131,6 +133,14 @@ func (f *ProcessFactory) Open(ctx context.Context, opts Options) (Runner, error)
 		for _, candidate := range group.hosts {
 			select {
 			case <-candidate.done:
+				select {
+				case <-candidate.stopped:
+				default:
+					total++
+					if factory == f {
+						factoryTotal++
+					}
+				}
 				continue
 			default:
 			}
@@ -171,8 +181,7 @@ func (f *ProcessFactory) Open(ctx context.Context, opts Options) (Runner, error)
 		if p.closed {
 			p.starting--
 			p.mu.Unlock()
-			_ = host.Close()
-			return nil, core.E(core.Overloaded, "harness pool is draining")
+			return nil, errors.Join(core.E(core.Overloaded, "harness pool is draining"), host.Close())
 		}
 		f.group.hosts = append(f.group.hosts, host)
 		host.credentialContext = credentialContext
@@ -196,15 +205,13 @@ func (f *ProcessFactory) Open(ctx context.Context, opts Options) (Runner, error)
 	}
 	data, err := a.request(initCtx, "open", wire)
 	if err != nil {
-		_ = a.Close()
-		return nil, err
+		return nil, errors.Join(err, a.Close())
 	}
 	var opened struct {
 		NativeTools []core.Tool `json:"native_tools"`
 	}
 	if err := json.Unmarshal(data, &opened); err != nil {
-		_ = a.Close()
-		return nil, err
+		return nil, errors.Join(err, a.Close())
 	}
 	a.nativeTools = opened.NativeTools
 	return a, nil
@@ -233,16 +240,17 @@ func (p *HostPool) Limits() PoolLimits { return p.limits }
 // Close drains acquisition and reaps every owned process, including crashed hosts.
 // The session engine settles/checkpoints attachments before application shutdown.
 func (p *HostPool) Close() error {
-	p.mu.Lock()
-	p.closed = true
-	var hosts []*process
-	for _, group := range p.groups {
-		hosts = append(hosts, group.hosts...)
-	}
-	p.mu.Unlock()
-	var result error
-	for _, host := range hosts {
-		result = errors.Join(result, host.Close())
-	}
-	return result
+	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		p.closed = true
+		var hosts []*process
+		for _, group := range p.groups {
+			hosts = append(hosts, group.hosts...)
+		}
+		p.mu.Unlock()
+		for _, host := range hosts {
+			p.closeErr = errors.Join(p.closeErr, host.Close())
+		}
+	})
+	return p.closeErr
 }

@@ -32,8 +32,15 @@ type Unavailable struct{ Message string }
 func (e *Unavailable) Error() string { return e.Message }
 
 type RuntimeProvider interface {
-	Resolve(core.Session, core.ToolBinding) ([]Binding, error)
+	Resolve(core.Session, core.ToolBinding, string) ([]Binding, error)
+	Rollback(string, string, string)
 	CloseSession(string, string)
+}
+
+func (r *Registry) Rollback(tenant, id, admission string) {
+	if r.Runtime != nil {
+		r.Runtime.Rollback(tenant, id, admission)
+	}
 }
 
 func (r *Registry) CloseSession(tenant, id string) {
@@ -63,7 +70,7 @@ func ValidateProviders(providers map[string]Provider) error {
 
 var toolName = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{0,63}$`)
 
-func (r *Registry) resolve(ctx context.Context, s core.Session) (*Registry, error) {
+func (r *Registry) resolve(ctx context.Context, s core.Session, admission string) (*Registry, error) {
 	bindings := []Binding{}
 	for _, name := range s.Config.Tools {
 		t, ok := r.tools[name]
@@ -116,7 +123,7 @@ func (r *Registry) resolve(ctx context.Context, s core.Session) (*Registry, erro
 			if b.Executor == "" || len(b.Runtime) == 0 || len(b.Operations) != 0 || len(b.Parameters) != 0 || r.Runtime == nil {
 				return nil, core.E(core.Invalid, "invalid runtime binding")
 			}
-			available, err = r.Runtime.Resolve(s, b)
+			available, err = r.Runtime.Resolve(s, b, admission)
 			if err != nil {
 				return nil, err
 			}
@@ -182,9 +189,16 @@ func sameDescriptors(a, b []core.Tool) bool {
 	return reflect.DeepEqual(av, bv)
 }
 
-func (r *Registry) Bind(ctx context.Context, s *core.Session) error {
-	bound, err := r.resolve(ctx, *s)
+func (r *Registry) Bind(ctx context.Context, s *core.Session, admission string) error {
+	if !core.ValidID(admission) {
+		return core.E(core.Invalid, "a creation admission id is required")
+	}
+	bound, err := r.resolve(ctx, *s, admission)
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
+		r.Rollback(s.Tenant, s.ID, admission)
 		return err
 	}
 	s.Descriptors = descriptors(bound, *s)
@@ -192,7 +206,7 @@ func (r *Registry) Bind(ctx context.Context, s *core.Session) error {
 }
 
 func (r *Registry) Describe(ctx context.Context, s core.Session) ([]core.Tool, error) {
-	bound, err := r.resolve(ctx, s)
+	bound, err := r.resolve(ctx, s, "")
 	if err != nil {
 		var unavailable *Unavailable
 		if errors.As(err, &unavailable) && s.Descriptors != nil {
@@ -208,7 +222,7 @@ func (r *Registry) Describe(ctx context.Context, s core.Session) ([]core.Tool, e
 }
 
 func (r *Registry) Invoke(ctx context.Context, s core.Session, scope core.ToolScope, call core.Call, progress func(json.RawMessage)) (core.Result, error) {
-	bound, err := r.resolve(ctx, s)
+	bound, err := r.resolve(ctx, s, "")
 	if err != nil {
 		var unavailable *Unavailable
 		if core.ErrorCode(err) == core.Forbidden || errors.As(err, &unavailable) {
