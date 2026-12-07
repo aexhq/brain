@@ -42,6 +42,7 @@ func RemoteLog(size, maxBytes int64, read func(string, int, int64) ([]core.Event
 type Subscription struct {
 	Events   chan core.Event
 	Done     chan struct{}
+	mu       sync.Mutex // Acquire after log.mu when both are needed.
 	bytes    int64
 	maxBytes int64
 	err      error
@@ -49,11 +50,31 @@ type Subscription struct {
 }
 
 func (s *Subscription) Close()     { s.log.mu.Lock(); defer s.log.mu.Unlock(); s.log.remove(s, nil) }
-func (s *Subscription) Err() error { s.log.mu.Lock(); defer s.log.mu.Unlock(); return s.err }
+func (s *Subscription) Err() error { s.mu.Lock(); defer s.mu.Unlock(); return s.err }
 func (s *Subscription) Consumed(e core.Event) {
-	s.log.mu.Lock()
-	defer s.log.mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.bytes -= int64(len(e.Data) + 256)
+}
+
+// Called under log.mu. Overflow and its terminal outcome share the accounting lock.
+func (s *Subscription) publish(e core.Event) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sz := int64(len(e.Data) + 256)
+	if s.bytes+sz > s.maxBytes {
+		s.err = core.E(core.Overloaded, "subscriber byte limit reached")
+	} else {
+		select {
+		case s.Events <- e:
+			s.bytes += sz
+			return true
+		default:
+			s.err = core.E(core.Overloaded, "subscriber queue full")
+		}
+	}
+	close(s.Done)
+	return false
 }
 
 type cursor struct {
@@ -197,16 +218,8 @@ func (l *Log) Publish(e core.Event) {
 
 func (l *Log) publish(e core.Event) {
 	for s := range l.subs {
-		sz := int64(len(e.Data) + 256)
-		if s.bytes+sz > s.maxBytes {
-			l.remove(s, core.E(core.Overloaded, "subscriber byte limit reached"))
-			continue
-		}
-		select {
-		case s.Events <- e:
-			s.bytes += sz
-		default:
-			l.remove(s, core.E(core.Overloaded, "subscriber queue full"))
+		if !s.publish(e) {
+			delete(l.subs, s)
 		}
 	}
 }
@@ -216,6 +229,8 @@ func (l *Log) remove(s *Subscription, err error) {
 		return
 	}
 	delete(l.subs, s)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.err = err
 	close(s.Done)
 }

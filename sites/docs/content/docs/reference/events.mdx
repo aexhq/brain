@@ -103,4 +103,5 @@ When subscribing over SSE, Brain captures the current log boundary under lock, r
 
 - **Multi-turn streams:** SSE streams stay open across `idle` transitions and future turns until the client disconnects, the server shuts down, or the session is closed.
 - **Client disconnects:** Closing an SSE connection never interrupts a running turn on the server.
+- **Publication and consumption:** Retained events enter live queues only after their durable append completes. Live-event consumption uses subscriber-local accounting, independent of later durable appends. Subscription registration and removal remain ordered with appends.
 - **Slow-consumer eviction:** Each SSE subscriber has a bounded in-memory buffer (`limits.subscriber_events`, default `128`, and `limits.subscriber_bytes`, default `2 MiB`). If a slow client falls behind either limit during live streaming, Brain closes that subscriber's connection without affecting the turn or other subscribers; the client can immediately reconnect with its last `cursor`.
