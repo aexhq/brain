@@ -8,6 +8,7 @@ import (
 
 	core "github.com/aexhq/brain/services/brain/api"
 	"github.com/aexhq/brain/services/storage/archive"
+	"github.com/aexhq/brain/services/storage/replication"
 )
 
 func syncStatus(m *persistence.Manifest) core.SyncStatus {
@@ -23,8 +24,11 @@ func (e *Engine) dirty(tenant, id string) {
 	}
 }
 
-func (e *Engine) flush(ctx context.Context, id string) (core.SyncStatus, error) {
+func (e *Engine) flush(ctx context.Context, id string, background bool) (core.SyncStatus, error) {
 	a, err := e.load(ctx, id)
+	if background && core.ErrorCode(err) == core.Overloaded {
+		return core.SyncStatus{}, replication.ErrDeferred
+	}
 	if err != nil {
 		return core.SyncStatus{}, err
 	}
@@ -69,7 +73,7 @@ func (e *Engine) Flush(ctx context.Context, g core.Grant, id string) (core.SyncS
 	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	s, err := e.flush(ctx, id)
+	s, err := e.flush(ctx, id, false)
 	if err == nil && e.syncer != nil {
 		e.syncer.Retry(core.SessionKey(g.Tenant, id))
 	}

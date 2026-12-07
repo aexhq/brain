@@ -51,6 +51,31 @@ session placement, distributed ownership, or remote native files.
   </Step>
 </Steps>
 
+### Background publication
+
+The embedded replication worker and distributed metadata publisher each run at
+most four background session publications at once. Brain further limits its
+embedded worker to the configured loaded-session capacity. A blocked publication
+occupies one slot; independent queued sessions and newly discovered changes can
+use the others. The embedded worker selects ready sessions in round-robin key order.
+The distributed publisher discovers metadata in bounded pages and retains at
+most one page of queued references.
+
+Each session has at most one background publication in flight per dispatcher.
+Changes made during a publication remain pending after its captured generation
+is acknowledged. Failures retain dirty state, and the embedded worker preserves
+its retry limits and backlog admission checks. Local loaded-session pressure
+defers an embedded background publication until a later interval without consuming
+its external failure budget; foreground operations retain their overload responses.
+Every publication receives a
+45-second context. Cancellation stops dispatch and joins active publications
+before the dispatcher reports completion.
+
+Publication concurrency does not change object-before-head ordering, per-session
+flush serialization, external owner/version checks, or the external durability
+barrier. Adapter implementations must support concurrent calls for independent
+sessions and honor cancellation.
+
 ## `Metadata` interface
 
 `Metadata` provides `Put(ctx, session, checkpointID)`, `Get(ctx, tenant, id)`, `List(ctx, tenant, after, limit)`, and `Close()`:
