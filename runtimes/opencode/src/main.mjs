@@ -1,4 +1,4 @@
-import { mkdir, readFile, appendFile, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, appendFile, stat, rm } from "node:fs/promises";
 import path from "node:path";
 import { OpenCode } from "@opencode/sdk";
 import { Model, Provider } from "@opencode/plugin";
@@ -7,8 +7,6 @@ import { Effect, Layer } from "effect";
 import { RunnerSession, serve, identity, unknownUsage } from "../../common/bridge.mjs";
 import { loadImages } from "../../common/media.mjs";
 
-let boot;
-const attachments = new Map();
 const deny = { action: "*", resource: "*", effect: "deny" };
 const usage = value => {
   if (!value) return unknownUsage();
@@ -17,23 +15,6 @@ const usage = value => {
   if (!Object.keys(quantities).length) return unknownUsage();
   return { availability: value.input_tokens !== undefined && value.output_tokens !== undefined ? "reported" : "partial", semantics: "snapshot", ...quantities, input_cache: "included", output_reasoning: "included" };
 };
-function launch() {
-  return boot ??= (async () => {
-    const home = path.join(process.cwd(), "opencode");
-    await mkdir(path.join(home, "work"), { recursive: true });
-    return OpenCode.create({
-      database: { path: path.join(home, "native.sqlite") },
-      config: { directory: path.join(home, "config"), project: false, claude: false, content: "{}" },
-      models: { fetch: false, snapshot: false }, fs: { filewatcher: false, fff: false },
-      log: { emit() {} },
-      instances: {
-        key: session => session.metadata.brain,
-        configure: key => ({ plugins: [attachments.get(key).plugin()] }),
-      },
-    }, { overrides: [SessionRestart.node.replace(Layer.succeed(SessionRestart.Service, { resumeSuspendedSessions: Effect.void }))] });
-  })();
-}
-
 class OpenCodeSession extends RunnerSession {
   snapshots = new Map();
   plugin() {
@@ -131,9 +112,17 @@ class OpenCodeSession extends RunnerSession {
     this.requestEvidence = undefined; this.attempt = undefined;
   }
   async open(options) {
-    this.options = options; attachments.set(options.session_id, this);
-    this.host = await launch();
-    this.location = { directory: path.join(process.cwd(), "opencode", "work") };
+    this.options = options;
+    this.home = await mkdtemp(path.join(process.cwd(), "opencode-"));
+    this.location = { directory: path.join(this.home, "work") };
+    await mkdir(this.location.directory, { recursive: true });
+    this.host = await OpenCode.create({
+      database: { path: path.join(this.home, "native.sqlite") },
+      config: { directory: path.join(this.home, "config"), project: false, claude: false, content: "{}" },
+      models: { fetch: false, snapshot: false }, fs: { filewatcher: false, fff: false },
+      log: { emit() {} },
+      plugins: [this.plugin()],
+    }, { overrides: [SessionRestart.node.replace(Layer.succeed(SessionRestart.Service, { resumeSuspendedSessions: Effect.void }))] });
     let info;
     try {
       for (const line of (await readFile(path.join(options.dir, "session.jsonl"), "utf8")).trim().split("\n")) {
@@ -185,6 +174,10 @@ class OpenCodeSession extends RunnerSession {
     await appendFile(file, entries.join("\n") + "\n");
     return [{ path: "session.jsonl", size: (await stat(file)).size, append_only: true }];
   }
-  async detach() { await this.host.sessions.remove({ sessionID: this.nativeID }); attachments.delete(this.options.session_id); return {}; }
+  async detach() {
+    await this.host?.close();
+    if (this.home) await rm(this.home, { recursive: true, force: true });
+    return {};
+  }
 }
 serve(attachment => new OpenCodeSession(attachment));

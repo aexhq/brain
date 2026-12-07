@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFile, spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
@@ -9,7 +9,6 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
-import { promisify } from "node:util";
 import { responsesReply } from "./model-responses.mjs";
 const requireSDK = createRequire(new URL("../../bin/sdk-consumer/package.json", import.meta.url));
 const { Brain, BrainError, Pi, Codex, OpenCode, Model, ApiKey, CredentialReference, Tool, ManagedTool } = await import(pathToFileURL(requireSDK.resolve("@aexhq/brain")).href);
@@ -132,14 +131,15 @@ function startProcess(command, args, env, options = {}) {
     child, completion, get output() { return output; }, get stdout() { return stdout; }, get ended() { return ended; },
     async stop() {
       if (ended) return;
-      // Kill only this owned process tree, including its Pi child. This is also
-      // the crash injection used on both Windows and Linux (no skipped paths).
+      // Windows native jobs own descendants after abrupt service death. A second
+      // recursive killer races that cleanup and reports already-exited children.
       if (process.platform === "win32") {
-        await promisify(execFile)("taskkill", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true, timeout: 10000 });
+        child.kill("SIGKILL");
       } else {
         try { process.kill(-child.pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
       }
       await until(() => ended, Boolean, "process exit", 10000);
+      assert.ok(!ended.error, ended.error);
     },
   };
 }

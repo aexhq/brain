@@ -354,6 +354,7 @@ func TestHostPoolCloseReportsOwnedFailuresAndStillClosesPeers(t *testing.T) {
 		}
 		p := writeProcess(t, input)
 		p.owner, p.group = f.Pool, f.group
+		p.directory = t.TempDir()
 		p.waited, p.readDone = make(chan struct{}), make(chan struct{})
 		close(p.waited)
 		close(p.readDone)
@@ -373,6 +374,12 @@ func TestHostPoolCloseReportsOwnedFailuresAndStillClosesPeers(t *testing.T) {
 	}
 	if cleaned.Load() != 2 || len(f.group.hosts) != 0 {
 		t.Fatal("one failed cleanup prevented independent host retirement")
+	}
+	if _, err := os.Stat(hosts[0].directory); err != nil {
+		t.Fatalf("unconfirmed owned cleanup removed its directory: %v", err)
+	}
+	if _, err := os.Stat(hosts[1].directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("successful peer cleanup retained its directory: %v", err)
 	}
 	if err := hosts[0].Close(); !errors.Is(err, transportErr) || !errors.Is(err, treeErr) {
 		t.Fatalf("repeated close lost the cleanup result: %v", err)

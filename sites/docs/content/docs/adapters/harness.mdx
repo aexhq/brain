@@ -59,7 +59,8 @@ You do not need to write Go code to add a harness runner. Every entry in the `"h
   until the owned cleanup attempt finishes; Sandbox separately retains registered
   environments after failed deletion, counting them against its capacity until a
   successful retry. Brain logs cleanup failures when it drops or evicts a resident
-  runner.
+  runner. Local Windows shutdown waits for owned descendant processes to exit;
+  failed process cleanup retains the owned working directory.
 
 ### Brain → Runner requests (`stdin`)
 
@@ -119,7 +120,7 @@ Configure `harnesses.codex.command` as `["node", "runtimes/codex/src/main.mjs"]`
 
 One owned native App Server shares compatible threads. Hosts are partitioned by a private credential-context digest; the key is supplied in the child environment without mutating the Brain or runner process environment. Dynamic tools are the exact Brain catalog, environment access is disabled, and the pinned exclusion settings remove native local tools and question/approval capabilities.
 
-The adapter selects the pinned server's complete JSONL history mode (`historyMode: "legacy"`). This is an upstream storage selection, not a Brain compatibility layer. Checkpoints append only the changed native rollout suffix and a small adapter-state record. Cold opens import the native checkpoint into the owned host and resume it without inference. Detachment archives the settled native thread and verifies `notLoaded` before releasing residency. Repeated interruption shares the same cancellation operation.
+The adapter selects the pinned server's complete JSONL history mode (`historyMode: "legacy"`). This is an upstream storage selection, not a Brain compatibility layer. Checkpoints append only the changed native rollout suffix and a small adapter-state record. Cold opens import the native checkpoint into the owned host and resume it without inference. Detachment unsubscribes the settled native thread with no idle-retention delay, waits for native shutdown, and verifies `notLoaded` before releasing residency. It does not archive the thread. Repeated interruption shares the same cancellation operation.
 
 App Server exposes native-turn and cumulative token observations rather than a complete per-request pre-dispatch hook. Receipts identify `boundary: "native_turn"`, mark generation/compaction/retry coverage as unmeasured, and retain observed positive token deltas as partial evidence. Unreported or ambiguous counters stay unknown. See the [qualification matrix](https://github.com/aexhq/brain/blob/main/docs/research/qualification.md).
 
@@ -127,9 +128,9 @@ App Server exposes native-turn and cumulative token observations rather than a c
 
 Configure `harnesses.opencode.command` as `["node", "runtimes/opencode/src/main.mjs"]` with the `openai-responses` transport. `brain.OpenCode(command)` installs the process-factory policy. The runner pins the SDK, core and plugin packages to `2.0.30` and the Effect runtime family to `4.0.1`. Unsupported transports, reasoning selections and the reserved `execute` tool name fail admission.
 
-One owned embedded host uses separate native instance registries for each Brain session. The registry removes native tools and selects HTTP transport explicitly; permissions deny every action except selected Brain tools and always deny Code Mode. Model hooks inject each attachment's private credential into its own request. Optional title inference is suppressed. The embedding layer replaces `SessionRestart` with a passive startup service, so restoring native state does not continue work.
+One owned Node process shares attachment-owned embedded SDK contexts. Each context has its own native database, instance registry, configuration and callbacks; detach closes that context and removes its temporary state without stopping peers. The registry removes native tools and selects HTTP transport explicitly; permissions deny every action except selected Brain tools and always deny Code Mode. Model hooks inject each attachment's private credential into its own request. Optional title inference is suppressed. The embedding layer replaces `SessionRestart` with a passive startup service, so restoring native state does not continue work.
 
-Native session exports supply metadata and messages, including compaction state. Each checkpoint scans that session's export and appends only changed message records and current metadata to `session.jsonl`. It never copies the shared SQLite database or peer sessions. Restoring folds those records and imports them through the native session API. This keeps checkpoint writes incremental; export reads still grow with that session's history.
+Native session exports supply metadata and messages, including compaction state. Each checkpoint scans that session's export and appends only changed message records and current metadata to `session.jsonl`. It never copies the native SQLite database or peer sessions. Restoring folds those records and imports them through the native session API. This keeps checkpoint writes incremental; export reads still grow with that session's history.
 
 Acknowledged native model hooks record logical primary, compaction and other enabled requests. HTTP hooks record physical attempts, failures and provider identifiers; raw Responses usage carries explicit cache/reasoning inclusion semantics. Streaming and non-streaming summary responses use the same evidence contract. WebSocket transport is excluded by the selected native provider settings and a rejecting handshake hook. See the [qualification matrix](https://github.com/aexhq/brain/blob/main/docs/research/qualification.md).
 

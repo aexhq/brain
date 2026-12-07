@@ -566,7 +566,7 @@ func (p *process) Close() error {
 		<-p.readDone
 		p.callWG.Wait()
 		p.closeErr = p.stopErr
-		if p.directory != "" {
+		if p.directory != "" && p.stopErr == nil {
 			p.closeErr = errors.Join(p.closeErr, os.RemoveAll(p.directory))
 		}
 		p.owner.mu.Lock()
