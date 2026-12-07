@@ -156,7 +156,12 @@ func TestOverflowReferencesStayBoundedAndDiskScanRecoversEverySession(t *testing
 		mu.Lock()
 		all := len(synced) == count
 		mu.Unlock()
-		return all && w.Admit()
+		if !all || !w.Admit() {
+			return false
+		}
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return len(w.pending) == 0
 	})
 	w.mu.Lock()
 	defer w.mu.Unlock()

@@ -3,7 +3,7 @@ import { after, before, test } from "node:test";
 import { access, appendFile, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { responsesReply } from "./model-responses.mjs";
-import { Pi, Brain, Model, ApiKey, Tool, ManagedTool, sessionDirectory, build, call, config, delay, fixture, history, jsonBody, message,
+import { Pi, Brain, BrainError, Model, ApiKey, Tool, ManagedTool, sessionDirectory, build, call, config, delay, fixture, history, jsonBody, message,
   modelReply, rejects, removeTemp, result, root, state, tokens, until,
 } from "./fixture.mjs";
 
@@ -693,7 +693,13 @@ test("a fresh cache restores uploaded history and native context; explicit rollb
   const stream = await f.observe(s.id);
   await rejects(f.api.restore(s.id, saved.checkpoint), 409, "conflict");
   await stream.stop();
-  const rollback = await f.api.restore(s.id, saved.checkpoint);
+  // Client cancellation does not acknowledge server-side reader/publication release.
+  const rollback = await until(async () => {
+    try { return await f.api.restore(s.id, saved.checkpoint); }
+    catch (error) {
+      if (!(error instanceof BrainError) || error.status !== 409 || error.code !== "conflict" || error.message !== "session is in use") throw error;
+    }
+  }, Boolean, "restore after session references are released");
   assert.equal(rollback.status, "interrupted");
   assert.deepEqual(ids(await history(f.api, s.id)), ids(savedHistory));
   await rejects(f.api.history(s.id, queued.cursor), 409, "cursor_unavailable");
