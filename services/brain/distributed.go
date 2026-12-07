@@ -90,6 +90,6 @@ func newDistributed(ctx context.Context, o Options) (_ *Server, err error) {
 		}
 		base.ServeHTTP(w, r)
 	})
-	s.http = &http.Server{Addr: c.Listen, Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10}
+	s.http = &http.Server{Addr: c.Listen, Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10}
 	return s, nil
 }

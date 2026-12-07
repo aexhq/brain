@@ -20,6 +20,17 @@ to the caller. Run `services/storage/local/metadata_test.go` against each implem
 plus the restart/recovery journeys. A remote SQL database alone does not provide
 session placement, distributed ownership, or remote native files.
 
+## Distributed attachment finalization
+
+The Storage workspace stages attachment bodies separately from session metadata
+updates. Each workspace retains 64 hashed upload lanes; a stalled body does not
+hold the metadata lock used by saves, transcript appends, or deletion. Finalization
+reads the latest record and attachment list, rechecks deletion and the 128-item
+limit, then conditionally writes the completed attachment list at that revision.
+Ownership fencing and revision conflicts reject stale finalizations. Unlinked
+objects are not message-addressable; external publication still commits referenced
+objects before the session head.
+
 ## Built-in implementations
 
 | Interface | Purpose | Built-in implementations |
