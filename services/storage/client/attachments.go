@@ -32,8 +32,29 @@ func (w *Workspace) attachments(ctx context.Context, i api.Identity, ref string)
 	return out, err
 }
 
-// UploadAttachment links a completed stream to the session with one metadata
-// write. Partial uploads are never message-addressable objects.
+func (w *Workspace) attachmentState(ctx context.Context, i api.Identity, knownRef string, items []core.Attachment) (api.Record, []core.Attachment, error) {
+	r, err := w.record(ctx, i)
+	if err != nil {
+		return r, nil, err
+	}
+	if r.Deleted {
+		return r, nil, core.E(core.NotFound, "session was deleted")
+	}
+	// Equal content-addressed references retain this upload's immutable list.
+	if r.Attachments != knownRef {
+		items, err = w.attachments(ctx, i, r.Attachments)
+		if err != nil {
+			return r, nil, err
+		}
+	}
+	if len(items) >= 128 {
+		return r, nil, core.E(core.Overloaded, "session attachment limit reached")
+	}
+	return r, items, nil
+}
+
+// UploadAttachment links a completed stream to the latest session metadata.
+// Partial uploads are never message-addressable objects.
 func (w *Workspace) UploadAttachment(ctx context.Context, id, name, mediaType string, body io.Reader) (core.Attachment, error) {
 	var out core.Attachment
 	if name == "" || len(name) > 255 || strings.ContainsAny(name, "\r\n\x00") || len(mediaType) > 128 || !strings.Contains(mediaType, "/") {
@@ -41,23 +62,19 @@ func (w *Workspace) UploadAttachment(ctx context.Context, id, name, mediaType st
 	}
 	i := w.identity(ctx, id)
 	m := w.lock(i)
-	m.Lock()
-	defer m.Unlock()
-	r, err := w.record(ctx, i)
+	m.upload.Lock()
+	defer m.upload.Unlock()
+	r, items, err := w.attachmentState(ctx, i, "", nil)
 	if err != nil {
 		return out, err
-	}
-	if r.Deleted {
-		return out, core.E(core.NotFound, "session was deleted")
-	}
-	items, err := w.attachments(ctx, i, r.Attachments)
-	if err != nil {
-		return out, err
-	}
-	if len(items) >= 128 {
-		return out, core.E(core.Overloaded, "session attachment limit reached")
 	}
 	ref, size, err := w.Client.Upload(ctx, i, body, AttachmentBytes)
+	if err != nil {
+		return out, err
+	}
+	m.Lock()
+	defer m.Unlock()
+	r, items, err = w.attachmentState(ctx, i, r.Attachments, items)
 	if err != nil {
 		return out, err
 	}

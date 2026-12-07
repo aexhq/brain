@@ -27,6 +27,10 @@ go run ./services/brain/cmd/brain -config brain.json -check
 
 Configuration files are limited to 4 MiB. Unknown JSON fields and trailing JSON data are rejected at startup. Relative paths (such as `data_dir` or `persistence.directory`) resolve from the working directory of the Brain process.
 
+Both embedded and distributed Brain HTTP servers allow 10 seconds for request
+headers and 30 seconds for the complete request read, including the body.
+These read deadlines do not limit SSE response lifetimes or upgraded connections.
+
 ## Distributed service configuration
 
 The Docker composition uses four JSON files in `deploy/docker`. Brain's `services` object selects distributed execution; its `harnesses` map must contain the Pi profile. Service-call authentication uses the configured environment variable. Secret values do not belong in JSON files.

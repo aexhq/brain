@@ -14,19 +14,24 @@ import (
 	"time"
 )
 
+type workspaceLock struct {
+	sync.Mutex
+	upload sync.Mutex
+}
+
 type Workspace struct {
 	MediaOrigins []string
 	Client       *api.Client
 	Owner        string
 	Epoch        uint64
 	MaxBytes     int64
-	locks        [64]sync.Mutex
+	locks        [64]workspaceLock
 }
 
 func (w *Workspace) identity(ctx context.Context, id string) api.Identity {
 	return api.Identity{Tenant: core.Tenant(ctx), Session: id, Owner: w.Owner, Epoch: w.Epoch}
 }
-func (w *Workspace) lock(i api.Identity) *sync.Mutex {
+func (w *Workspace) lock(i api.Identity) *workspaceLock {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(core.SessionKey(i.Tenant, i.Session)))
 	return &w.locks[h.Sum32()%64]
