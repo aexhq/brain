@@ -133,6 +133,17 @@ func TestPinnedWorkingSetRejectsNewLoadsWithoutBlockingExistingSessionAndRecover
 		t.Fatalf("pressure blocked an already loaded session: %v", err)
 	}
 	waitStatus(t, e, grant, first.ID, "idle")
+	// Idle is persisted before the worker clears its eviction blocker.
+	retired := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(retired)
+	}()
+	select {
+	case <-retired:
+	case <-time.After(5 * time.Second):
+		t.Fatal("session worker did not retire after reporting idle")
+	}
 	releaseFirst()
 	if _, err := e.Submit(ctx, grant, third.ID, input); err != nil {
 		t.Fatalf("unpin did not restore admission: %v", err)
