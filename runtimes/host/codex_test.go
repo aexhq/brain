@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -149,6 +151,180 @@ func writeNativeResponse(t *testing.T, w http.ResponseWriter, tool bool) {
 	send("response.output_item.done", map[string]any{"output_index": 0, "item": item})
 	response["status"], response["output"] = "completed", []any{item}
 	send("response.completed", map[string]any{"response": response})
+}
+
+func TestNativeCheckpointReopensWhilePeerKeepsSharedHostAlive(t *testing.T) {
+	for _, name := range []string{"codex", "opencode"} {
+		t.Run(name, func(t *testing.T) {
+			var requests atomic.Int32
+			credentials := map[string]string{"/v1/responses": "Bearer native-reopen-fixture"}
+			peerStarted := make(chan chan struct{}, 1)
+			for round := 0; round < 3; round++ {
+				credentials[fmt.Sprintf("/round-%d/v1/responses", round)] = fmt.Sprintf("Bearer native-reopen-%d", round)
+			}
+			provider := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+				if err != nil || len(body) > 1<<20 {
+					t.Error("invalid bounded provider request")
+					http.Error(w, "invalid fixture request", http.StatusBadRequest)
+					return
+				}
+				expected, ok := credentials[r.URL.Path]
+				if !ok || r.Header.Get("Authorization") != expected {
+					t.Error("native request used another attachment's provider context")
+					http.Error(w, "invalid fixture context", http.StatusForbidden)
+					return
+				}
+				if requests.Add(1) > 6 {
+					t.Error("unexpected native inference replay")
+					http.Error(w, "fixture request limit", http.StatusTooManyRequests)
+					return
+				}
+				if bytes.Contains(body, []byte("peer remains available")) {
+					release := make(chan struct{})
+					select {
+					case peerStarted <- release:
+					case <-r.Context().Done():
+						return
+					}
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				writeNativeResponse(t, w, false)
+			}))
+			provider.Config.ReadHeaderTimeout = time.Second
+			provider.Config.ReadTimeout = 2 * time.Second
+			provider.Config.WriteTimeout = 10 * time.Second
+			provider.Config.MaxHeaderBytes = 8 << 10
+			provider.Start()
+			defer provider.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			script, err := filepath.Abs(filepath.Join("..", name, "src", "main.mjs"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pool, err := NewHostPool(PoolLimits{Hosts: 1, Starting: 1, ActiveTurns: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := pool.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			factory := Codex([]string{"node", script})
+			if name == "opencode" {
+				factory = OpenCode([]string{"node", script})
+			}
+			factory.Pool = pool
+			factory.MaxHosts, factory.MaxShared, factory.MaxActiveTurns = 1, 2, 2
+			options := func() Options {
+				return Options{
+					Lifetime: ctx, SessionID: core.ID(), Dir: t.TempDir(),
+					Config:   core.Config{Model: "openai/gpt-4.1-mini", ReasoningEffort: "off"},
+					Provider: Provider{APIKey: "native-reopen-fixture", API: "openai-responses", BaseURL: provider.URL + "/v1"},
+					Tools:    []core.Tool{}, Event: func(string, json.RawMessage) error { return nil },
+				}
+			}
+			peer, err := factory.Open(ctx, options())
+			if err != nil {
+				t.Fatal(err)
+			}
+			hostDirectory := peer.(*attachment).host.directory
+			baseline, err := os.ReadDir(hostDirectory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bad := options()
+			checkpoint := "adapter.jsonl"
+			if name == "opencode" {
+				checkpoint = "session.jsonl"
+			}
+			if err := os.WriteFile(filepath.Join(bad.Dir, checkpoint), []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := factory.Open(ctx, bad); err == nil {
+				t.Fatal("invalid checkpoint unexpectedly opened")
+			}
+			opts := options()
+			for round := 0; round < 3; round++ {
+				if name == "opencode" {
+					opts.Provider.APIKey = fmt.Sprintf("native-reopen-%d", round)
+					opts.Provider.BaseURL = fmt.Sprintf("%s/round-%d/v1", provider.URL, round)
+				}
+				var retired atomic.Bool
+				opts.Event = func(string, json.RawMessage) error {
+					if retired.Load() {
+						return errors.New("callback belongs to a retired attachment")
+					}
+					return nil
+				}
+				subject, err := factory.Open(ctx, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if subject.(*attachment).host != peer.(*attachment).host {
+					t.Fatal("restore did not reuse the existing shared process")
+				}
+				if err := subject.Prompt(ctx, core.Text{Text: "continue the saved session"}); err != nil {
+					t.Fatalf("round %d: %v", round, err)
+				}
+				files, err := subject.Checkpoint(ctx)
+				if err != nil || len(files) == 0 {
+					t.Fatalf("round %d checkpoint: files=%d err=%v", round, len(files), err)
+				}
+				peerDone := make(chan error, 1)
+				go func() { peerDone <- peer.Prompt(ctx, core.Text{Text: "peer remains available"}) }()
+				var releasePeer chan struct{}
+				select {
+				case releasePeer = <-peerStarted:
+				case err := <-peerDone:
+					t.Fatalf("peer returned before the detach interleaving: %v", err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				if err := subject.Close(); err != nil {
+					t.Fatalf("round %d close: %v", round, err)
+				}
+				retired.Store(true)
+				if name == "opencode" {
+					entries, err := os.ReadDir(hostDirectory)
+					if err != nil || len(entries) != len(baseline) {
+						t.Fatalf("retired native state was retained: entries=%v err=%v", entries, err)
+					}
+					for i, entry := range entries {
+						if entry.Name() != baseline[i].Name() {
+							t.Fatal("retired native directory remained in the shared process")
+						}
+					}
+				}
+				select {
+				case err := <-peerDone:
+					t.Fatalf("detaching a settled attachment ended its active peer: %v", err)
+				default:
+				}
+				close(releasePeer)
+				select {
+				case err := <-peerDone:
+					if err != nil {
+						t.Fatalf("round %d peer: %v", round, err)
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			if err := peer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if requests.Load() != 6 {
+				t.Fatalf("native outcomes do not reconcile: %d requests", requests.Load())
+			}
+		})
+	}
 }
 
 func TestNativeOwnedHostFailureWithConcurrentSessions(t *testing.T) {

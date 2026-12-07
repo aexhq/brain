@@ -28,7 +28,7 @@ async function launchNative(options) {
   if (options.provider.api && options.provider.api !== "openai-responses") throw Object.assign(new Error(), { code: "unsupported", safeMessage: "Codex requires the Responses transport" });
   const home = path.join(process.cwd(), "codex"); await mkdir(home, { recursive: true });
   const base = options.provider.base_url || "https://api.openai.com/v1";
-  await writeFile(path.join(home, "config.toml"), `model_provider="brain"\nweb_search="disabled"\n[skills]\ninclude_instructions=false\n[skills.bundled]\nenabled=false\n[model_providers.brain]\nname="Brain"\nbase_url=${JSON.stringify(base)}\nwire_api="responses"\nenv_key="BRAIN_MODEL_KEY"\nrequires_openai_auth=false\nsupports_websockets=false\n[features]\nshell_tool=false\nimage_generation=false\napps=false\nplugins=false\nmemories=false\nmulti_agent=false\ngoals=false\ncollaboration_modes=false\n[tools.experimental_request_user_input]\nenabled=false\n`);
+  await writeFile(path.join(home, "config.toml"), `model_provider="brain"\nweb_search="disabled"\nthread_unload_delay_secs=0\n[skills]\ninclude_instructions=false\n[skills.bundled]\nenabled=false\n[model_providers.brain]\nname="Brain"\nbase_url=${JSON.stringify(base)}\nwire_api="responses"\nenv_key="BRAIN_MODEL_KEY"\nrequires_openai_auth=false\nsupports_websockets=false\n[features]\nshell_tool=false\nimage_generation=false\napps=false\nplugins=false\nmemories=false\nmulti_agent=false\ngoals=false\ncollaboration_modes=false\n[tools.experimental_request_user_input]\nenabled=false\n`);
   native = spawn(process.execPath, [binary, "app-server"], { cwd: process.cwd(), env: { ...process.env, CODEX_HOME: home, BRAIN_MODEL_KEY: options.provider.api_key }, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   native.stderr.on("data", () => {}); // Diagnostics can contain provider payloads.
   native.on("error", fatal); native.on("exit", fatal);
@@ -58,6 +58,7 @@ async function launchNative(options) {
     else if (message.method === "thread/tokenUsage/updated") { session.tokens = message.params.tokenUsage.total; session.tokenObservations = (session.tokenObservations ?? 0) + 1; }
     else if (message.method === "turn/started") session.nativeTurn = message.params.turn.id;
     else if (message.method === "turn/completed") session.completed?.(message.params.turn);
+    else if (message.method === "thread/closed") session.closed?.();
   });
   await rpc("initialize", { clientInfo: { name: "brain", version: "0.163.0" }, capabilities: { experimentalApi: true } });
   native.stdin.write(JSON.stringify({ method: "initialized" }) + "\n");
@@ -86,8 +87,8 @@ class CodexSession extends RunnerSession {
       this.tokens = Object.fromEntries(counters.map(key => [key, 0]));
     }
     this.thread = response.thread.id; this.source = response.thread.path;
-    if (!this.source) throw new Error("native rollout is unavailable");
     threads.set(this.thread, this);
+    if (!this.source) throw new Error("native rollout is unavailable");
     return { tools: [...this.tools] };
   }
   async prompt({ text, media }) {
@@ -153,7 +154,13 @@ class CodexSession extends RunnerSession {
     return Promise.all(["rollout.jsonl", "adapter.jsonl"].map(async file => ({ path: file, size: (await stat(path.join(this.options.dir, file))).size, append_only: true })));
   }
   async detach() {
-    await rpc("thread/archive", { threadId: this.thread });
+    if (!this.thread) return {};
+    // Unsubscription starts unloading; only thread/closed confirms shutdown.
+    const closed = new Promise(resolve => { this.closed = resolve; });
+    try {
+      const result = await rpc("thread/unsubscribe", { threadId: this.thread });
+      if (result.status !== "notLoaded") await closed;
+    } finally { this.closed = undefined; }
     const result = await rpc("thread/read", { threadId: this.thread, includeTurns: false });
     if (result.thread.status.type !== "notLoaded") throw new Error("native thread remained resident");
     threads.delete(this.thread);
