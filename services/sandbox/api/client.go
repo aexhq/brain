@@ -11,7 +11,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -86,7 +88,10 @@ func (c *Client) Export(ctx context.Context, id string, w io.Writer, limit int64
 	}
 	return e
 }
-func (c *Client) Process(ctx context.Context, id string, input Process) (io.ReadWriteCloser, error) {
+func (c *Client) Process(ctx context.Context, id string, input Process) (result io.ReadWriteCloser, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	u := strings.TrimRight(c.URL, "/")
 	wsURL := strings.Replace(strings.Replace(u, "https://", "wss://", 1), "http://", "ws://", 1) + "/environments/" + id + "/process"
 	cfg, e := websocket.NewConfig(wsURL, u)
@@ -96,31 +101,57 @@ func (c *Client) Process(ctx context.Context, id string, input Process) (io.Read
 	cfg.Header.Set("Authorization", "Bearer "+c.Token)
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(cfg.Header))
 	cfg.Dialer = &net.Dialer{Timeout: 10 * time.Second}
-	ws, e := websocket.DialConfig(cfg)
+	ws, e := cfg.DialContext(ctx)
 	if e != nil {
-		return nil, e
+		return nil, errors.Join(ctx.Err(), e)
 	}
 	ws.MaxPayloadBytes = 4 << 20
+	s := &stream{Conn: ws}
+	s.stop = context.AfterFunc(ctx, func() { _ = s.close() })
+	defer func() {
+		if result == nil {
+			err = errors.Join(err, s.Close())
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if e = websocket.JSON.Send(ws, input); e != nil {
-		ws.Close()
-		return nil, e
+		return nil, errors.Join(ctx.Err(), e)
 	}
 	var response Failure
 	if e = websocket.JSON.Receive(ws, &response); e != nil {
-		ws.Close()
-		return nil, e
+		return nil, errors.Join(ctx.Err(), e)
 	}
 	if response.Error != "" {
-		ws.Close()
 		return nil, errors.New(response.Error)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = ws.Close() })
-	return &stream{ReadWriteCloser: ws, stop: stop}, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 type stream struct {
-	io.ReadWriteCloser
+	net.Conn
 	stop func() bool
+	once sync.Once
+	err  error
 }
 
-func (s *stream) Close() error { s.stop(); return s.ReadWriteCloser.Close() }
+func (s *stream) close() error {
+	s.once.Do(func() {
+		// WebSocket.Close writes a close frame under the writer lock. Expire
+		// pending I/O first so an unresponsive peer cannot prevent teardown.
+		deadlineErr := s.Conn.SetDeadline(time.Now())
+		closeErr := s.Conn.Close()
+		// The expired deadline can reject the optional close frame.
+		if errors.Is(closeErr, os.ErrDeadlineExceeded) {
+			closeErr = nil
+		}
+		s.err = errors.Join(deadlineErr, closeErr)
+	})
+	return s.err
+}
+
+func (s *stream) Close() error { s.stop(); return s.close() }

@@ -37,8 +37,15 @@ func Factory(client *api.Client, state State, maxBytes int64) *harness.ProcessFa
 		if lifetime == nil {
 			lifetime = ctx
 		}
+		lifetime, c.cancel = context.WithCancel(lifetime)
+		stopStartup := context.AfterFunc(ctx, c.cancel)
+		defer stopStartup()
 		c.ReadWriteCloser, err = client.Process(lifetime, env.ID, api.Process{Command: []string{"node", "/app/runtimes/pi/dist/main.js"}})
 		if err != nil {
+			return nil, err
+		}
+		stopStartup()
+		if err = ctx.Err(); err != nil {
 			return nil, err
 		}
 		return c, nil
@@ -51,6 +58,7 @@ type connection struct {
 	id, session string
 	state       State
 	maxBytes    int64
+	cancel      context.CancelFunc
 	once        sync.Once
 	err         error
 }
@@ -58,6 +66,9 @@ type connection struct {
 func (c *connection) Directory() string { return "/workspace/native" }
 func (c *connection) Close() error {
 	c.once.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
+		}
 		if c.ReadWriteCloser != nil {
 			c.err = c.ReadWriteCloser.Close()
 		}
