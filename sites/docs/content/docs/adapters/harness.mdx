@@ -45,6 +45,9 @@ You do not need to write Go code to add a harness runner. Every entry in the `"h
 - **Frame limit:** Each line is capped at `4 MiB` (`MaxFrame = 4 << 20`) with strict JSON decoding (`DisallowUnknownFields`).
 - **Standard streams:** `stdout` is reserved strictly for `RunnerFrame` JSON lines. Brain suppresses runner diagnostic payloads from logs.
 - **Startup timeout:** The initial `open` request during `Factory.Open` has a 30-second timeout.
+- **Isolated process startup:** Sandbox process upgrade and acknowledgement obey
+  caller cancellation. With a separate process lifetime, a successful Pi launch
+  survives cancellation of its startup context.
 - **Write timeout:** Writer admission and each frame write share a five-second
   budget, shortened by caller cancellation. Cancellation before writer admission
   leaves other attachments running. An interrupted or partial write stops that
