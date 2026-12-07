@@ -117,7 +117,9 @@ func New(opts Options) (*Engine, error) {
 			cancel()
 			return nil, errors.New("invalid synchronization limits")
 		}
-		syncOptions := replication.Options{Scan: opts.Store.Scan, Flush: e.flush, Logger: opts.Logger, State: func(ctx context.Context, s core.Session) (*api.Manifest, int64, error) {
+		syncOptions := replication.Options{Scan: opts.Store.Scan, Flush: func(ctx context.Context, id string) (core.SyncStatus, error) {
+			return e.flush(ctx, id, true)
+		}, MaxConcurrent: opts.MaxLoaded, Logger: opts.Logger, State: func(ctx context.Context, s core.Session) (*api.Manifest, int64, error) {
 			e.hydrateMu.Lock()
 			defer e.hydrateMu.Unlock()
 			return opts.Store.SyncState(ctx, s)

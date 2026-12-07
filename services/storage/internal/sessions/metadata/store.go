@@ -514,66 +514,86 @@ func (s *Store) List(ctx context.Context, tenant, after string, limit int) ([]ap
 func (s *Store) Replicate(ctx context.Context, interval time.Duration, onError func(error)) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	const concurrency = 4
+	type completion struct {
+		key string
+		err error
+	}
+	// Every claimed slot can finish reporting after the dispatcher stops.
+	results := make(chan completion, concurrency)
+	running := make(map[string]bool, concurrency)
+	cache, cached := s.Disk.(*tiering.Store)
+	var pending []string
+	var after string
+	refresh := false
 	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if len(pending) == 0 && (refresh || after != "") {
+			var err error
+			if cached {
+				pending, err = cache.DirtyKeys(ctx)
+				refresh = false
+			} else {
+				if after == "" {
+					refresh = false
+				}
+				var page adapters.Page
+				page, err = s.Disk.List(ctx, "", after, 100)
+				after = page.Next
+				for _, object := range page.Objects {
+					pending = append(pending, object.Key)
+				}
+			}
+			if err != nil {
+				pending, after, refresh = nil, "", false
+				if ctx.Err() == nil {
+					onError(err)
+				}
+			}
+		}
+		for len(pending) != 0 && len(running) < concurrency && ctx.Err() == nil {
+			k := pending[0]
+			pending = pending[1:]
+			if running[k] {
+				continue
+			}
+			running[k] = true
+			workers.Go(func() { results <- completion{k, s.replicateOne(ctx, k)} })
+		}
+		if len(pending) == 0 && len(running) < concurrency && (refresh || after != "") {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-		}
-		if cache, ok := s.Disk.(*tiering.Store); ok {
-			keys, err := cache.DirtyKeys(ctx)
-			if err != nil {
-				onError(err)
-				continue
+			refresh = true
+		case result := <-results:
+			delete(running, result.key)
+			if result.err != nil && ctx.Err() == nil {
+				onError(result.err)
 			}
-			for _, k := range keys {
-				m := &s.locks[slot(k)]
-				m.Lock()
-				v, e := s.read(ctx, k)
-				m.Unlock()
-				if e != nil {
-					onError(e)
-					continue
-				}
-				c, cancel := context.WithTimeout(ctx, 45*time.Second)
-				_, e = s.Flush(c, api.Identity{Tenant: v.Record.Tenant, Session: v.Record.Session.ID})
-				cancel()
-				if e != nil && ctx.Err() == nil {
-					onError(e)
-				}
-			}
-			continue
-		}
-		var after string
-		for {
-			p, err := s.Disk.List(ctx, "", after, 100)
-			if err != nil {
-				onError(err)
-				break
-			}
-			for _, o := range p.Objects {
-				m := &s.locks[slot(o.Key)]
-				m.Lock()
-				v, e := s.read(ctx, o.Key)
-				m.Unlock()
-				if e != nil {
-					onError(e)
-					continue
-				}
-				if v.Record.Revision == v.SyncedRevision {
-					continue
-				}
-				c, cancel := context.WithTimeout(ctx, 45*time.Second)
-				_, e = s.Flush(c, api.Identity{Tenant: v.Record.Tenant, Session: v.Record.Session.ID})
-				cancel()
-				if e != nil && ctx.Err() == nil {
-					onError(fmt.Errorf("publish session metadata: %w", e))
-				}
-			}
-			if p.Next == "" {
-				break
-			}
-			after = p.Next
 		}
 	}
+}
+
+func (s *Store) replicateOne(ctx context.Context, k string) error {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	m := &s.locks[slot(k)]
+	m.Lock()
+	v, err := s.read(ctx, k)
+	m.Unlock()
+	if err != nil || v.Record.Revision == v.SyncedRevision {
+		return err
+	}
+	_, err = s.Flush(ctx, api.Identity{Tenant: v.Record.Tenant, Session: v.Record.Session.ID})
+	if err != nil {
+		return fmt.Errorf("publish session metadata: %w", err)
+	}
+	return nil
 }
