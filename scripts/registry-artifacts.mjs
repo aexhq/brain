@@ -3,7 +3,9 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-// A 404 means unpublished. Auth failures, outages, and version reuse must fail.
+class ArchiveNotReadyError extends Error {}
+
+// Only an absent catalog/version is unpublished. Advertised archives must match.
 export async function missingArtifacts(registry, release, directory, request = fetch) {
   assert.equal(registry, 'npm', 'unknown registry');
   if (release.npmPackages) {
@@ -27,6 +29,10 @@ export async function missingArtifacts(registry, release, directory, request = f
     const remote = published.find(item => item.filename === file);
     if (!remote) { missing.push(file); continue; }
     const download = await request(remote.url, { signal: AbortSignal.timeout(30000) });
+    if (download.status === 404) {
+      await download.body?.cancel();
+      throw new ArchiveNotReadyError(`${file}: HTTP 404; advertised archive is not available yet`);
+    }
     assert.equal(download.status, 200, `${file}: HTTP ${download.status}`);
     assert.ok((await readFile(path.join(directory, file))).equals(Buffer.from(await download.arrayBuffer())),
       `${file} already exists with different bytes; bump the SDK version or the server package version`);
@@ -34,11 +40,15 @@ export async function missingArtifacts(registry, release, directory, request = f
   return missing;
 }
 
-// Registries acknowledge uploads before public metadata becomes visible. Poll
+// Registries acknowledge uploads before metadata and archives become visible. Poll
 // only reads; never repeat a publish. Outages and byte mismatches still fail fast.
 export async function waitForArtifacts(registry, release, directory, { request = fetch, pause = delay, attempts = 20 } = {}) {
   for (let attempt = 0; attempt < attempts; attempt++) {
-    if ((await missingArtifacts(registry, release, directory, request)).length === 0) return;
+    try {
+      if ((await missingArtifacts(registry, release, directory, request)).length === 0) return;
+    } catch (error) {
+      if (!(error instanceof ArchiveNotReadyError)) throw error;
+    }
     if (attempt + 1 < attempts) await pause(15000);
   }
   throw new Error(`${registry} did not expose the tested distributions before the verification deadline`);
