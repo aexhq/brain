@@ -339,6 +339,116 @@ func (w *failingNativeClose) Close() error {
 	return errors.Join(w.WriteCloser.Close(), w.err)
 }
 
+type retiringNativeWriter struct {
+	writes, closes     atomic.Int32
+	writeErr, closeErr error
+}
+
+func (w *retiringNativeWriter) Write([]byte) (int, error) {
+	w.writes.Add(1)
+	return 0, w.writeErr
+}
+
+func (w *retiringNativeWriter) Close() error {
+	w.closes.Add(1)
+	return w.closeErr
+}
+
+func TestAttachmentCloseAfterOwnerCancellationPreservesCleanup(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		cancelOwner bool
+		failCleanup bool
+	}{
+		{"cancelled", true, false},
+		{"cancelled-cleanup-failure", true, true},
+		{"live-detach-failure", false, false},
+		{"live-detach-and-cleanup-failure", false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			detachErr := errors.New("detach transport failed")
+			transportErr := errors.New("transport cleanup failed")
+			treeErr := errors.New("owned process cleanup failed")
+			in := &retiringNativeWriter{writeErr: detachErr}
+			if test.failCleanup {
+				in.closeErr = transportErr
+			}
+			f := &ProcessFactory{}
+			f.init.Do(f.initialize)
+			p := writeProcess(t, in)
+			p.owner, p.group = f.Pool, f.group
+			p.directory = t.TempDir()
+			p.waited, p.readDone = make(chan struct{}), make(chan struct{})
+			close(p.waited)
+			close(p.readDone)
+			var cleaned atomic.Int32
+			p.killTree = func() error {
+				cleaned.Add(1)
+				if test.failCleanup {
+					return treeErr
+				}
+				return nil
+			}
+			f.group.hosts = append(f.group.hosts, p)
+			a := &attachment{id: "retiring", host: p, pool: f.Pool}
+			p.attachments = map[string]*attachment{a.id: a}
+			if test.cancelOwner {
+				// Cancellation precedes the asynchronous process-exit notification.
+				p.cancel()
+			}
+			select {
+			case <-p.done:
+				t.Fatal("fixture did not retain the owner-cancellation window")
+			default:
+			}
+			err := a.Close()
+			firstWrites := in.writes.Load()
+			wantWrites := int32(1)
+			if test.cancelOwner {
+				wantWrites = 0
+			}
+			if in.writes.Load() != wantWrites {
+				t.Errorf("detach writes=%d, want %d", in.writes.Load(), wantWrites)
+			}
+			if errors.Is(err, detachErr) != !test.cancelOwner ||
+				errors.Is(err, transportErr) != test.failCleanup ||
+				errors.Is(err, treeErr) != test.failCleanup {
+				t.Errorf("close lost or manufactured a failure: %v", err)
+			}
+			if test.cancelOwner && !test.failCleanup && err != nil {
+				t.Errorf("retiring a cancelled owner failed: %v", err)
+			}
+			if in.closes.Load() != 1 || cleaned.Load() != 1 || len(f.group.hosts) != 0 || len(p.attachments) != 0 {
+				t.Fatal("close did not retire exactly its owned resources")
+			}
+			if _, statErr := os.Stat(p.directory); test.failCleanup {
+				if statErr != nil {
+					t.Fatalf("failed cleanup lost its retained directory: %v", statErr)
+				}
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("successful cleanup retained its directory: %v", statErr)
+			}
+			results := make(chan error, 16)
+			for range cap(results) {
+				go func() { results <- a.Close() }()
+			}
+			for range cap(results) {
+				select {
+				case repeated := <-results:
+					if (repeated == nil) != (err == nil) || repeated != nil && repeated.Error() != err.Error() {
+						t.Fatalf("repeated close changed its result: %v", repeated)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("repeated close did not finish")
+				}
+			}
+			if in.writes.Load() != firstWrites || in.closes.Load() != 1 || cleaned.Load() != 1 {
+				t.Fatal("repeated close repeated an owned operation")
+			}
+		})
+	}
+}
+
 func TestHostPoolCloseReportsOwnedFailuresAndStillClosesPeers(t *testing.T) {
 	f := &ProcessFactory{}
 	f.init.Do(f.initialize)

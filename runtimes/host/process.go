@@ -540,6 +540,7 @@ func (a *attachment) Close() error {
 		defer cancel()
 		select {
 		case <-a.host.done:
+		case <-a.host.ctx.Done():
 		default:
 			_, a.closeErr = a.request(ctx, "detach", nil)
 		}
