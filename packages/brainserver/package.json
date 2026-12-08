@@ -1,6 +1,6 @@
 {
   "name": "brainserver",
-  "version": "4.0.7",
+  "version": "4.0.8",
   "description": "Brain, an open-source managed agent platform, for Node.js",
   "license": "MIT",
   "type": "module",
