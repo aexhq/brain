@@ -181,7 +181,7 @@ jobs:
       - run: npm --prefix sites/docs ci --ignore-scripts
       - run: npm --prefix sites/docs run build
       - run: npm --prefix sites/docs test
-      - uses: actions/upload-pages-artifact@5f327015a708106f6f1b7c9a633901af30fe80cb
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf
         with:
           path: sites/docs/out
 
